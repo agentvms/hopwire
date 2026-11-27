@@ -1,0 +1,13 @@
+# gitleaks: the default rules, plus the two things they take for a secret and are not (answered here so a scan of this repository, or of the export, reads 0).
+title = "Hopwire"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "RFC 6455 section 1.3: the sample Sec-WebSocket-Key used by a test that speaks raw HTTP"
+regexes = ['''dGhlIHNhbXBsZSBub25jZQ==''']
+
+[[allowlists]]
+description = "The example pairing code in a doc comment (a code works once, for 10 minutes; it is not a stored secret)"
+regexes = ['''7-violet-anchor''']

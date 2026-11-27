@@ -1,0 +1,26 @@
+[package]
+name = "avr"
+description = "The person-side program as a library: commands, setup, the background service, mounts. A program passes in its own other side (Provider)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap = { version = "4.6.7", features = ["derive"] }
+serde_json = "1"
+link-core = { path = "../link-core" }
+link-files = { path = "../link-files" }
+link-mount = { path = "../link-mount" }
+link-remote = { path = "../link-remote" }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net", "io-util", "io-std"] }
+ring = "0.17.14"
+libc = "0.2"
+spake2 = "0.4"
+zeroize = "1"
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+link-host = { path = "../link-host" }
+
+[dev-dependencies]
+link-hub = { path = "../link-hub" }
+link-core = { path = "../link-core", features = ["testkit"] }

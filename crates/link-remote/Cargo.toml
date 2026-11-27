@@ -1,0 +1,20 @@
+[package]
+name = "link-remote"
+description = "Shell, run-a-command and copy-files channels: the machine side handlers and the computer side clients"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+link-core = { path = "../link-core" }
+link-files = { path = "../link-files" }
+libc = "0.2"
+rand = "0.10.3"
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "io-util", "process", "signal", "net"] }
+
+[dev-dependencies]
+link-core = { path = "../link-core", features = ["testkit"] }
+tokio-tungstenite = "0.26"
+futures-util = "0.3.34"

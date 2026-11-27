@@ -1,0 +1,25 @@
+[package]
+name = "link-mount"
+description = "The other side's folder as an ordinary folder: a cached, write-back view (vfs) and its FUSE mount (Linux)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+link-core = { path = "../link-core" }
+link-files = { path = "../link-files" }
+thiserror = "2.0.21"
+ring = "0.17.14"
+bytes = "1.12.1"
+futures-util = "0.3.34"
+hyper = { version = "1.12.0", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+http-body-util = "0.1.5"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "io-util"] }
+
+[dev-dependencies]
+link-core = { path = "../link-core", features = ["testkit"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.18.0", default-features = false }
+libc = "0.2"

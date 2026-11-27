@@ -1,0 +1,25 @@
+[package]
+name = "link-hub"
+description = "Meeting point and relay anyone can run: STUN, a WebSocket relay for two computers that dial out, and a short-lived pairing mailbox"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap = { version = "4.6.7", features = ["derive"] }
+futures-util = "0.3.34"
+httparse = "1.10.1"
+link-core = { path = "../link-core" }
+rand = "0.10.3"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-acme = { version = "0.15.4", default-features = false, features = ["ring", "tokio", "webpki-roots"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "signal"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = "0.26"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
+link-core = { path = "../link-core", features = ["testkit"] }
+link-files = { path = "../link-files" }
+link-remote = { path = "../link-remote" }
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }

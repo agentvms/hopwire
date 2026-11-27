@@ -1,0 +1,15 @@
+[package]
+name = "link-host"
+description = "The serving half of the machine side as a library: device list, handlers, the served folder, route file, farewell"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+link-core = { path = "../link-core" }
+link-files = { path = "../link-files" }
+link-remote = { path = "../link-remote" }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "io-util"] }
+
+[dev-dependencies]
+link-core = { path = "../link-core", features = ["testkit"] }
