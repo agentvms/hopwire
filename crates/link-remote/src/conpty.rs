@@ -74,6 +74,8 @@ pub struct Timeouts {
     pub last: Duration,
     /// How often the exit of the shell is looked for.
     pub poll: Duration,
+    /// The most starting the shell may take. A start that is still running then is given up; if it ever ends, the shell it made is ended.
+    pub start: Duration,
 }
 
 impl Default for Timeouts {
@@ -84,6 +86,7 @@ impl Default for Timeouts {
             drain: Duration::from_secs(2),
             last: Duration::from_secs(10),
             poll: Duration::from_millis(100),
+            start: Duration::from_secs(20),
         }
     }
 }
@@ -145,9 +148,23 @@ async fn handle(stream: Stream, console: Arc<dyn Console>, t: Timeouts) {
         cols: cols.clamp(1, 1000),
         cwd: console.home(),
     };
-    let started = {
+    // The start is a blocking system call that can hang. It gets a deadline; a start that is given up on cannot be stopped, but if it ever
+    // finishes, the shell it made is ended and its console closed (so it is not left running, and the thread is not left holding one).
+    let mut starting = {
         let console = console.clone();
-        tokio::task::spawn_blocking(move || console.start(&spec)).await
+        tokio::task::spawn_blocking(move || console.start(&spec))
+    };
+    let started = match tokio::time::timeout(t.start, &mut starting).await {
+        Ok(r) => r,
+        Err(_) => {
+            tokio::spawn(async move {
+                if let Ok(Ok(late)) = starting.await {
+                    late.kill();
+                    close_on_a_thread(&late);
+                }
+            });
+            return fail(126, format!("{}: did not start in time", program.display())).await;
+        }
     };
     let session = match started {
         Ok(Ok(s)) => s,
@@ -174,18 +191,24 @@ async fn handle(stream: Stream, console: Arc<dyn Console>, t: Timeouts) {
             }
         });
     }
-    // keys: a thread that writes, so a shell that reads nothing blocks nothing else
-    let (itx, irx) = std::sync::mpsc::channel::<Vec<u8>>();
+    // keys: a thread that writes, so a shell that reads nothing blocks nothing else. The computer's credit for a piece of input is returned
+    // only after the shell took it (the same as `exec`): a shell that never reads stalls the sender at the stream window and costs no more memory.
+    let (itx, mut irx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, u32)>();
+    let credit = rx.credit();
     {
         let s = session.clone();
+        let rt = tokio::runtime::Handle::current();
         std::thread::spawn(move || {
-            while let Ok(b) = irx.recv() {
-                if s.write(&b).is_err() {
+            while let Some((b, held)) = irx.blocking_recv() {
+                let wrote = s.write(&b).is_ok();
+                rt.block_on(credit.grant(held));
+                if !wrote {
                     break;
                 }
             }
         });
     }
+    let credit = rx.credit();
     // the end of the shell: a thread that looks every `poll`
     let (xtx, mut xrx) = tokio::sync::oneshot::channel::<Option<u32>>();
     {
@@ -210,20 +233,25 @@ async fn handle(stream: Stream, console: Arc<dyn Console>, t: Timeouts) {
         let s = session.clone();
         tokio::spawn(async move {
             loop {
-                match rx.recv().await.and_then(|m| Msg::decode(&m)) {
-                    Some(Msg::Input(b)) => {
-                        if itx.send(b).is_err() {
+                match rx
+                    .recv_held()
+                    .await
+                    .and_then(|(m, held)| Some((Msg::decode(&m)?, held)))
+                {
+                    Some((Msg::Input(b), held)) => {
+                        if itx.send((b, held)).is_err() {
                             break;
                         }
                     }
-                    Some(Msg::Resize { rows, cols }) => {
+                    Some((Msg::Resize { rows, cols }, held)) => {
+                        credit.grant(held).await;
                         let s = s.clone();
                         let _ = tokio::task::spawn_blocking(move || {
                             s.resize(rows.clamp(1, 1000), cols.clamp(1, 1000))
                         })
                         .await;
                     }
-                    Some(_) => {}
+                    Some((_, held)) => credit.grant(held).await,
                     None => {
                         // the computer is gone: end the shell and what it started
                         s.kill();
@@ -235,6 +263,21 @@ async fn handle(stream: Stream, console: Arc<dyn Console>, t: Timeouts) {
         })
     };
 
+    // Output goes to the computer from a task of its own: when the computer stops reading, only that task waits, and the shell's end and the
+    // deadlines below are still looked at.
+    let activity = Arc::new(tokio::sync::Notify::new());
+    let mut sender = {
+        let (tx, activity) = (tx.clone(), activity.clone());
+        tokio::spawn(async move {
+            while let Some(b) = orx.recv().await {
+                if send(&tx, &Msg::Out(b)).await.is_err() {
+                    return false;
+                }
+                activity.notify_one();
+            }
+            true
+        })
+    };
     let mut exit: Option<Option<u32>> = None;
     let mut deadline: Option<Instant> = None;
     let mut hard: Option<Instant> = None;
@@ -248,18 +291,16 @@ async fn handle(stream: Stream, console: Arc<dyn Console>, t: Timeouts) {
             }
         };
         tokio::select! {
-            chunk = orx.recv() => match chunk {
-                None => break,
-                Some(b) => {
-                    if send(&tx, &Msg::Out(b)).await.is_err() {
-                        delivered = false;
-                        break;
-                    }
-                    if let (Some(h), false) = (hard, closed) {
-                        deadline = Some((Instant::now() + t.idle).min(h));
-                    }
+            ended = &mut sender => {
+                // the output ended, or the computer stopped taking it
+                delivered = ended.unwrap_or(false);
+                break;
+            }
+            () = activity.notified() => {
+                if let (Some(h), false) = (hard, closed) {
+                    deadline = Some((Instant::now() + t.idle).min(h));
                 }
-            },
+            }
             code = &mut xrx, if exit.is_none() => {
                 exit = Some(code.ok().flatten());
                 let now = Instant::now();
@@ -276,6 +317,7 @@ async fn handle(stream: Stream, console: Arc<dyn Console>, t: Timeouts) {
             }
         }
     }
+    sender.abort();
     feeder.abort();
     // whatever way this ended, nothing of the shell is left running
     session.kill();

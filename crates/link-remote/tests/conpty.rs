@@ -25,6 +25,8 @@ struct State {
     closed: bool,
     killed: bool,
     resizes: Vec<(u16, u16)>,
+    /// Bytes the shell has taken from `write`.
+    taken: usize,
 }
 
 /// A shell made of a script: a line ending in `\r` is answered `got:<line>`, `exit N` ends it with code N.
@@ -33,6 +35,8 @@ struct FakeSession {
     cv: Condvar,
     /// The output never ends, even when the console is closed (a console that hangs on close).
     stuck: bool,
+    /// `write` does not return until the shell is killed or the console closed (a shell that reads no input).
+    block_writes: bool,
 }
 
 impl Session for FakeSession {
@@ -57,6 +61,14 @@ impl Session for FakeSession {
 
     fn write(&self, data: &[u8]) -> std::io::Result<()> {
         let mut g = self.s.lock().unwrap();
+        while self.block_writes && !g.killed && !g.closed {
+            g = self
+                .cv
+                .wait_timeout(g, Duration::from_millis(20))
+                .unwrap()
+                .0;
+        }
+        g.taken += data.len();
         g.keys.extend_from_slice(data);
         for &b in data {
             if b != b'\r' {
@@ -107,6 +119,11 @@ struct Fake {
     started: Mutex<Vec<(Spec, Arc<FakeSession>)>>,
     fail_start: bool,
     stuck: bool,
+    block_writes: bool,
+    /// Output queued before the shell is handed over, in pieces of 64 KiB.
+    flood: usize,
+    /// `start` takes this long (a start that hangs).
+    start_takes: Duration,
 }
 
 impl Console for Fake {
@@ -122,6 +139,7 @@ impl Console for Fake {
     }
 
     fn start(&self, spec: &Spec) -> std::io::Result<Arc<dyn Session>> {
+        std::thread::sleep(self.start_takes);
         if self.fail_start {
             return Err(std::io::Error::other("cannot start"));
         }
@@ -129,8 +147,15 @@ impl Console for Fake {
             s: Mutex::new(State::default()),
             cv: Condvar::new(),
             stuck: self.stuck,
+            block_writes: self.block_writes,
         });
-        s.s.lock().unwrap().out.push_back(b"PS> ".to_vec());
+        {
+            let mut g = s.s.lock().unwrap();
+            g.out.push_back(b"PS> ".to_vec());
+            for _ in 0..self.flood / 65536 {
+                g.out.push_back(vec![b'x'; 65536]);
+            }
+        }
         self.started.lock().unwrap().push((spec.clone(), s.clone()));
         Ok(s)
     }
@@ -143,6 +168,7 @@ fn quick() -> Timeouts {
         drain: Duration::from_millis(600),
         last: Duration::from_secs(2),
         poll: Duration::from_millis(20),
+        start: Duration::from_millis(400),
     }
 }
 
@@ -356,4 +382,149 @@ async fn several_shells_at_once_do_not_mix() {
         b.1
     );
     assert_eq!(console.started.lock().unwrap().len(), 2);
+}
+
+/// Open a shell as a peer that does its own reading: `Started` is read, then the caller decides what to read.
+async fn raw_peer(w: &World) -> (link_core::msg::MsgSender, link_core::msg::MsgReceiver) {
+    use link_remote::proto::Msg;
+    let (tx, mut rx) = link_core::msg::split(w.open(SHELL).await);
+    tx.send(
+        &Msg::ShellOpen {
+            shell: String::new(),
+            term: "xterm".into(),
+            rows: 24,
+            cols: 80,
+        }
+        .encode(),
+    )
+    .await
+    .unwrap();
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("Started in time")
+            .expect("stream open");
+        if matches!(Msg::decode(&m), Some(Msg::Started)) {
+            break;
+        }
+    }
+    (tx, rx)
+}
+
+async fn first_session(console: &Fake) -> Arc<FakeSession> {
+    let begun = Instant::now();
+    loop {
+        if let Some((_, s)) = console.started.lock().unwrap().first() {
+            return s.clone();
+        }
+        assert!(begun.elapsed() < Duration::from_secs(5), "no shell started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_peer_that_stops_reading_cannot_keep_a_finished_shell_and_its_console_open() {
+    use link_remote::proto::Msg;
+    let (w, console) = machine(
+        "conpty-backpressure",
+        Fake {
+            flood: 25 * 1024 * 1024,
+            ..Fake::default()
+        },
+    )
+    .await;
+    let (tx, _rx_never_read) = raw_peer(&w).await;
+    let shell = first_session(&console).await;
+    // the stream window (4 MiB) fills with output the peer never takes
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    tx.send(&Msg::Input(b"exit 0\r".to_vec()).encode())
+        .await
+        .unwrap();
+    let begun = Instant::now();
+    while !shell.s.lock().unwrap().closed {
+        assert!(
+            begun.elapsed() < Duration::from_millis(1800),
+            "the console of an exited shell stayed open behind a peer that does not read"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn input_a_shell_does_not_read_is_not_taken_without_limit() {
+    use link_remote::proto::Msg;
+    let (w, console) = machine(
+        "conpty-input-credit",
+        Fake {
+            block_writes: true,
+            ..Fake::default()
+        },
+    )
+    .await;
+    let (tx, rx) = raw_peer(&w).await;
+    let shell = first_session(&console).await;
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pump = {
+        let sent = sent.clone();
+        tokio::spawn(async move {
+            for _ in 0..(16 * 1024 * 1024 / 65536) {
+                if tx
+                    .send(&Msg::Input(vec![b'k'; 65536]).encode())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                sent.fetch_add(65536, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let got = sent.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        got <= link_core::session::WINDOW + 2 * 65536,
+        "{got} bytes of input were taken from a peer for a shell that reads none"
+    );
+    assert!(got > 0);
+    assert_eq!(shell.s.lock().unwrap().taken, 0, "the shell read nothing");
+    // the shell is ended: the rest of the input is let through and dropped, and nothing is left waiting
+    shell.kill();
+    shell.close();
+    pump.abort();
+    drop(rx);
+}
+
+#[tokio::test]
+async fn a_start_that_hangs_is_given_up_and_a_shell_that_comes_late_is_ended() {
+    let (w, console) = machine(
+        "conpty-hung-start",
+        Fake {
+            start_takes: Duration::from_millis(1200),
+            ..Fake::default()
+        },
+    )
+    .await;
+    let begun = Instant::now();
+    let (e, _) = session(&w, "", (24, 80), vec![]).await;
+    match e {
+        Ended::Failed { code, text } => {
+            assert_eq!(code, 126);
+            assert!(text.contains("did not start in time"), "{text}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        begun.elapsed() < Duration::from_millis(1100),
+        "{:?}",
+        begun.elapsed()
+    );
+    let late = first_session(&console).await;
+    let waited = Instant::now();
+    while !(late.s.lock().unwrap().killed && late.s.lock().unwrap().closed) {
+        assert!(
+            waited.elapsed() < Duration::from_secs(3),
+            "the late shell was left running"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

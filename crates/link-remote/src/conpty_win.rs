@@ -23,11 +23,6 @@ use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::Console::{
     ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
 };
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
@@ -93,8 +88,8 @@ struct Pty {
     /// We read output here.
     output: Owned,
     process: Owned,
-    /// Ends every process the shell started when closed or terminated; 0 when it could not be made.
-    job: Owned,
+    /// Ends every process the shell started when closed or terminated.
+    job: crate::winproc::Job,
 }
 
 impl Pty {
@@ -200,17 +195,41 @@ impl Session for Pty {
     }
 
     fn kill(&self) {
-        // SAFETY: handles we own; the job ends every process of the shell, the process handle covers a shell outside the job.
-        unsafe {
-            if self.job.raw() as usize != 0 {
-                TerminateJobObject(self.job.raw(), 1);
-            }
-            TerminateProcess(self.process.raw(), 1);
-        }
+        // the job ends every process of the shell; the process handle covers a shell that is outside the job
+        self.job.kill();
+        // SAFETY: a process handle we own.
+        unsafe { TerminateProcess(self.process.raw(), 1) };
     }
 
     fn close(&self) {
         self.close_console();
+    }
+}
+
+/// A shell that was created suspended, for `contain::release`.
+struct Held<'a> {
+    job: &'a crate::winproc::Job,
+    process: &'a Owned,
+    thread: &'a Owned,
+}
+
+impl crate::contain::Suspended for Held<'_> {
+    fn assign(&self) -> io::Result<()> {
+        self.job.assign(self.process.raw())
+    }
+
+    fn resume(&self) -> io::Result<()> {
+        // SAFETY: a thread handle we own.
+        if unsafe { ResumeThread(self.thread.raw()) } == u32::MAX {
+            return Err(os_error());
+        }
+        Ok(())
+    }
+
+    fn terminate(&self) {
+        self.job.kill();
+        // SAFETY: a process handle we own.
+        unsafe { TerminateProcess(self.process.raw(), 1) };
     }
 }
 
@@ -301,22 +320,9 @@ impl Console for System {
         drop(in_read);
         drop(out_write);
 
-        // the job first, so the shell is in it before it runs a single instruction
-        // SAFETY: a new unnamed job, then its kill-on-close limit set from a zeroed structure of the right size.
-        let job = unsafe {
-            let j = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if !j.is_null() {
-                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                SetInformationJobObject(
-                    j,
-                    JobObjectExtendedLimitInformation,
-                    std::ptr::from_ref(&info).cast::<c_void>(),
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                );
-            }
-            Owned::new(j)
-        };
+        // the job first, so the shell is in it before it runs a single instruction (the same job as for a command: `winproc::Job`);
+        // without one the shell is not started
+        let job = crate::winproc::Job::new()?;
 
         // the attribute list that attaches the pseudo console to the new process
         let mut bytes = 0usize;
@@ -374,17 +380,12 @@ impl Console for System {
         }
         let process = Owned::new(pi.hProcess);
         let thread = Owned::new(pi.hThread);
-        // SAFETY: handles we own. A shell that cannot join the job still runs (and is ended through its own handle).
-        unsafe {
-            if job.raw() as usize != 0 {
-                AssignProcessToJobObject(job.raw(), process.raw());
-            }
-            if ResumeThread(thread.raw()) == u32::MAX {
-                let e = os_error();
-                TerminateProcess(process.raw(), 1);
-                return Err(e);
-            }
-        }
+        // the shell joins the job and only then runs; if it cannot, it is ended and the start fails (`contain::release`)
+        crate::contain::release(&Held {
+            job: &job,
+            process: &process,
+            thread: &thread,
+        })?;
         drop(thread);
         std::mem::forget(guard); // the console now belongs to the session
         Ok(Arc::new(Pty {

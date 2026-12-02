@@ -13,6 +13,8 @@ pub mod conpty;
 #[cfg(windows)]
 mod conpty_win;
 pub mod console;
+#[cfg(any(windows, test))]
+mod contain;
 pub mod cp;
 pub mod desktop;
 pub mod exec;

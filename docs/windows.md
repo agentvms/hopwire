@@ -28,7 +28,7 @@ is the same one every system uses (checked when a stream opens and again every t
 **Shell.** A pseudo console (ConPTY, Windows 10 1809 or newer) starts Windows PowerShell from the system folder (`System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo`) in the user's folder.
 `--shell cmd` (or `powershell`) picks the other one; anything else must be the full path of an existing program that ends in `.exe` (a drive letter and a slash; not a share, not `\\?\`, no name Windows
 would read as a device or a data stream, no batch file). There is no `/etc/shells` on Windows, and the shell is never found through a search path. The size is given at the start and every resize is passed on;
-the shell's exit code comes back like the Unix pty's (a Windows code is 32 bits and arrives as the same 32 bits; `0xC000013A`, what Ctrl-C gives, arrives as -1073741510). Everything the shell started is in a job object and ends with it.
+the shell's exit code comes back like the Unix pty's (a Windows code is 32 bits and arrives as the same 32 bits; `0xC000013A`, what Ctrl-C gives, arrives as -1073741510). The shell is created suspended, put in its job object, and only then allowed to run, so nothing it starts is outside the job; if the job cannot be made or the shell cannot join it, the shell is ended and the start fails (it never runs uncontained). Everything the shell started ends with it. Output goes to the computer from a task of its own, so a computer that stops reading cannot keep an exited shell's console open past the drain deadline; input credit is returned only after the shell took the keys, so a shell that reads nothing stalls the sender at the stream window; a start that hangs is given up after a deadline and a shell that comes late is ended.
 Every wait has a deadline: a stream that sends nothing is let go after 10 seconds, and output that does not end when the shell does is given 2 seconds.
 
 **Run.** Windows has no argument vector, so `run <peer> -- prog a "b c"` writes one command line by the rules every Windows program reads it with (`crates/link-remote/src/wincmdline.rs`):
@@ -37,7 +37,7 @@ written for them, and every short combination of space, tab, quote, backslash an
 program named is the program started (`CreateProcessW` through `std::process::Command`, which writes `"program"` and a space in front of the line handed to it). Refused with a message rather than approximated:
 a NUL anywhere, a quote in the program name, a line over 32,000 units, and **a batch file** (`.bat`, `.cmd`, any letter case, trailing dots and spaces ignored): `CreateProcess` runs those through `cmd.exe`, which reads
 `& | ^ %` in an argument, and no quoting is safe for that. Run `cmd.exe` by name if that is what is wanted. `& | < > ^ %` and wildcards are passed as they are: `CreateProcess` gives them no meaning, the program may.
-No console window opens for a command. Its end is a closed stream: the command and what it started are ended through the job object.
+No console window opens for a command. The command is created suspended and joins its job object before it runs (a command that starts a child as its first act has the child in the job); if that cannot be done the command is ended and the request fails with 126. Its end is a closed stream: the command and what it started are ended through the job object.
 
 **Copy.** A path for a Windows computer is `C:\Users\Ann\f.txt` or `C:/Users/Ann/f.txt` (a drive, then the path) or a name relative to the user's folder. Refused with a reason: a share (`\\server\x`), a device path
 (`\\?\`, `\\.\`), a path with a root and no drive (`\x`, `/x`), a drive-relative one (`C:x`, a bare `C:`), a NUL, and any part Windows would read as something else (`NUL`, `COM1.txt`, `file:stream`, a trailing dot or space). Names inside a copied
@@ -51,73 +51,7 @@ walked from its root one part at a time. Refused, whether or not the name exists
 | not a plain relative path | `..`, `/x`, `a\b`, `\\?\C:\x`, `\\.\PhysicalDrive0`, `\\server\share`, `C:\x`, `C:`, a NUL | split on `/`; `..`, a leading `/`, a backslash or a NUL; a colon is in each of the drive forms |
 | data streams, forbidden characters | `f:s`, `name::$DATA`, `d:$I30:$INDEX_ALLOCATION`, `a<b`, `a?b`, `a*b`, a control character | any of `: < > " | ? *` or a control character in a part |
 | trailing dots and spaces | `.ssh.`, `notes.txt ` | a part that ends in `.` or a space (Windows would open the name without it) |
-| devices | `CON`, `nul`, `COM0`..`COM9`, `LPT0`..`LPT9`, `COM¹ COM² COM³`, `CONIN# Hopwire on Windows
-
-Windows is a computer you work from: `hopwire.exe` pairs with other computers (Linux, Mac, Raspberry Pi) and opens a shell on them, runs a command on them and
-copies files both ways. It is also a computer others can reach: a paired computer whose owner here ran `allow <peer> shell` can open a shell on it, run commands and copy
-files, and a folder shared from it can be mounted by a Mac or Linux peer (below). Mounting a peer's folder on Windows is not there yet.
-
-Nothing is published for Windows yet. The program is built (`bash scripts/cross-build.sh x86_64-pc-windows-gnu`, target `x86_64-pc-windows-gnu`, with zig)
-so the checks cover it, and `scripts/release-bins` marks it `:build`: it is built, not packed into a release. Every pull request is also linted for it
-(`bash scripts/clippy-windows.sh`, part of `scripts/check.sh` when zig is installed).
-
-## What works, what does not
-
-| | Windows |
-|---|---|
-| `pair`, `unpair`, `status`, `machines`, `route` | yes |
-| `shell` (the console in raw mode, size changes sent on), `run`, `cp` (both ways) | yes |
-| `forward` and `expose` to a TCP port | yes (a Unix socket target is refused with a plain message) |
-| sharing a folder with a peer, allowing a peer ports | yes |
-| the background service | yes: a Task Scheduler task at logon (below) |
-| allowing a peer a shell, commands and copies into this computer | yes: `allow <peer> shell`, at a terminal, as on every system (below) |
-| `mount` | no: it says so (Linux and Mac only) |
-
-, `CONOUT# Hopwire on Windows
-
-Windows is a computer you work from: `hopwire.exe` pairs with other computers (Linux, Mac, Raspberry Pi) and opens a shell on them, runs a command on them and
-copies files both ways. It is also a computer others can reach: a paired computer whose owner here ran `allow <peer> shell` can open a shell on it, run commands and copy
-files, and a folder shared from it can be mounted by a Mac or Linux peer (below). Mounting a peer's folder on Windows is not there yet.
-
-Nothing is published for Windows yet. The program is built (`bash scripts/cross-build.sh x86_64-pc-windows-gnu`, target `x86_64-pc-windows-gnu`, with zig)
-so the checks cover it, and `scripts/release-bins` marks it `:build`: it is built, not packed into a release. Every pull request is also linted for it
-(`bash scripts/clippy-windows.sh`, part of `scripts/check.sh` when zig is installed).
-
-## What works, what does not
-
-| | Windows |
-|---|---|
-| `pair`, `unpair`, `status`, `machines`, `route` | yes |
-| `shell` (the console in raw mode, size changes sent on), `run`, `cp` (both ways) | yes |
-| `forward` and `expose` to a TCP port | yes (a Unix socket target is refused with a plain message) |
-| sharing a folder with a peer, allowing a peer ports | yes |
-| the background service | yes: a Task Scheduler task at logon (below) |
-| allowing a peer a shell, commands and copies into this computer | yes: `allow <peer> shell`, at a terminal, as on every system (below) |
-| `mount` | no: it says so (Linux and Mac only) |
-
-, `CLOCK# Hopwire on Windows
-
-Windows is a computer you work from: `hopwire.exe` pairs with other computers (Linux, Mac, Raspberry Pi) and opens a shell on them, runs a command on them and
-copies files both ways. It is also a computer others can reach: a paired computer whose owner here ran `allow <peer> shell` can open a shell on it, run commands and copy
-files, and a folder shared from it can be mounted by a Mac or Linux peer (below). Mounting a peer's folder on Windows is not there yet.
-
-Nothing is published for Windows yet. The program is built (`bash scripts/cross-build.sh x86_64-pc-windows-gnu`, target `x86_64-pc-windows-gnu`, with zig)
-so the checks cover it, and `scripts/release-bins` marks it `:build`: it is built, not packed into a release. Every pull request is also linted for it
-(`bash scripts/clippy-windows.sh`, part of `scripts/check.sh` when zig is installed).
-
-## What works, what does not
-
-| | Windows |
-|---|---|
-| `pair`, `unpair`, `status`, `machines`, `route` | yes |
-| `shell` (the console in raw mode, size changes sent on), `run`, `cp` (both ways) | yes |
-| `forward` and `expose` to a TCP port | yes (a Unix socket target is refused with a plain message) |
-| sharing a folder with a peer, allowing a peer ports | yes |
-| the background service | yes: a Task Scheduler task at logon (below) |
-| allowing a peer a shell, commands and copies into this computer | yes: `allow <peer> shell`, at a terminal, as on every system (below) |
-| `mount` | no: it says so (Linux and Mac only) |
-
-, `NUL.txt`, `con.txt.bak` | the part before the first dot (trailing spaces cut) names a device. `con.txt.bak` is refused on purpose: Windows opens the console for it |
+| devices | `CON`, `nul`, `COM0`..`COM9`, `LPT0`..`LPT9`, `COM¹ COM² COM³`, `CONIN$`, `CONOUT$`, `CLOCK$`, `NUL.txt`, `con.txt.bak` | the part before the first dot (trailing spaces cut) names a device. `con.txt.bak` is refused on purpose: Windows opens the console for it |
 | NTFS system names | `$MFT`, `$Extend`, `$Recycle.Bin`, `System Volume Information` | a list, any letter case |
 | 8.3 aliases | `PROGRA~1`, `NOTES~1.TXT` | a part shaped like an alias (up to 6 characters, `~`, digits, up to a 3-character extension) is refused unless the folder's listing holds exactly that name (a listing gives long names, never aliases). A new name in that shape is refused too |
 | junctions, symbolic links, mount points, any reparse point | `link`, `link/f`, `link/new` | each part that exists is looked at without following it (`FILE_ATTRIBUTE_REPARSE_POINT`); the first one found stops the walk. So cloud placeholders (OneDrive files not on this computer) are refused too, until a later release lists the tags that are safe. As a last check the deepest existing part must really land inside the folder (canonical path), which also catches a link the attribute did not show (found with Wine, which serves symbolic links without the reparse attribute) |
@@ -126,7 +60,7 @@ so the checks cover it, and `scripts/release-bins` marks it `:build`: it is buil
 Also hidden on every system now, beside the Unix and Mac names: the Windows places of browser profiles and saved logins (`AppData\Local\Google\Chrome*`, `Chromium`, `BraveSoftware`, `Microsoft\Edge*`, `AppData\Roaming\Mozilla`, `Opera*`,
 `gnupg`, `Microsoft\Credentials`, `Protect`, `Vault`) and `NTUSER.DAT*`. The program's own settings folder, when it lies inside a shared folder, is hidden under its Windows path (the lines of the ignore list use `/`, not `\`).
 
-What this does not cover, and says so: a part swapped for a junction between the check and the open (the same gap the Unix check has with a symbolic link; the other side has no request that makes a link, so only a process on
+Confinement while a path is in use: the folders of a resolved path (the share's root and every folder above the last part) are opened without following a link, judged again through the open handle (reparse point or not), and held open without delete sharing until the request is done, so on Windows no one can rename, replace or delete them in between; the last part is opened without following a link (`FILE_FLAG_OPEN_REPARSE_POINT`) and the open handle is asked whether it is a reparse point. This relies on Windows' sharing rules and is checked here only with a stand-in file system and, for the last part, a real symbolic link on Linux; it is checked on a real Windows computer in W-4. What it does not cover, and says so: a process on the same computer that holds delete rights on a folder and swaps the last part for a link after the open handle was judged (the open file is the file that was judged).
 this computer could do it), and anything about a real NTFS volume that only a real Windows computer shows (it is not checked under Wine; see below).
 
 ## Where things are kept

@@ -30,8 +30,11 @@
 //! Last check: the deepest part that exists must really land inside the folder (`Fs::real`, a canonical path), so a link that
 //! the attributes did not show is still refused.
 //!
-//! Not covered: a part that is swapped for a junction after the check and before the file is opened (the same gap the Unix
-//! check has with a symlink; the other side has no request that makes a link, so only a process on this computer could do it).
+//! Between the check and the use: `resolve_pinned` holds the share's root and every existing folder above the last part open (on Windows
+//! without `FILE_SHARE_DELETE`, so no one can rename, replace or delete them) until its `Pin` is dropped, judging each again through the
+//! open handle; the last part is opened by `open_read` without following a link and the open handle is asked whether it is a reparse point.
+//! Checked here with a stand-in that models the sharing rules and, for the last part, a real symbolic link; the real Windows behaviour is
+//! checked on a Windows computer. The Unix check has no such holding (it is unchanged).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -55,6 +58,32 @@ pub trait Fs {
     fn lists(&self, dir: &Path, name: &str) -> bool;
     /// Where the path really lands once every link is followed (the last check, for a link the attributes did not show).
     fn real(&self, path: &Path) -> io::Result<PathBuf>;
+    /// Hold a folder in place: open it without following a link, refuse it when it is a reparse point or not a folder, and keep it
+    /// open (on Windows without `FILE_SHARE_DELETE`, so no one can rename, replace or delete it, or what is above it, while it is held).
+    fn pin(&self, dir: &Path) -> io::Result<Pinned>;
+}
+
+/// What holds a folder in place; dropping it lets go.
+pub type Pinned = Box<dyn Send>;
+
+/// The folders of a validated path held in place until it is dropped. Keep it for as long as the path is used.
+#[derive(Default)]
+pub struct Pin(Vec<Pinned>);
+
+impl Pin {
+    /// Nothing held (a folder that is not judged by the NTFS rules).
+    pub fn none() -> Pin {
+        Pin(Vec::new())
+    }
+
+    /// How many folders are held.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// The real file system.
@@ -76,6 +105,33 @@ impl Fs for RealFs {
         path.canonicalize()
     }
 
+    fn pin(&self, dir: &Path) -> io::Result<Pinned> {
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            const FILE_SHARE_WRITE: u32 = 2;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            // no FILE_SHARE_DELETE: while this handle is open the folder cannot be renamed, replaced or deleted
+            o.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+            o.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+        }
+        let f = o.open(dir)?;
+        let md = f.metadata()?;
+        if is_reparse(&md) || !md.is_dir() {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        Ok(Box::new(f))
+    }
+
     fn lists(&self, dir: &Path, name: &str) -> bool {
         let Ok(rd) = std::fs::read_dir(dir) else {
             return false;
@@ -86,6 +142,39 @@ impl Fs for RealFs {
                 .is_some_and(|n| n.eq_ignore_ascii_case(name))
         })
     }
+}
+
+/// Open a file of the folder for reading, bound to what is opened: a link is not followed (`FILE_FLAG_OPEN_REPARSE_POINT`; `O_NOFOLLOW`
+/// elsewhere) and the open handle is asked whether it is one, so a file swapped for a link after the check is refused.
+pub fn open_read(path: &Path) -> io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        o.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = o.open(path)?;
+    if is_reparse(&f.metadata()?) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    Ok(f)
+}
+
+/// What is at `path`, never following a link; a link or other reparse point is refused.
+pub fn stat(path: &Path) -> io::Result<std::fs::Metadata> {
+    let md = std::fs::symlink_metadata(path)?;
+    if is_reparse(&md) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    Ok(md)
 }
 
 /// Is this entry a reparse point? On Windows the attribute says so; elsewhere a symbolic link is the same thing.
@@ -262,10 +351,25 @@ fn landed_inside(root: &Root, fs: &dyn Fs, path: &Path) -> bool {
 
 /// The NTFS `Root::resolve`: validate `rel`, walk it from the folder's root, and return the path (the same as the Unix one returns).
 pub fn resolve(root: &Root, fs: &dyn Fs, rel: &str, must_exist: bool) -> Result<PathBuf, Code> {
+    resolve_pinned(root, fs, rel, must_exist).map(|(p, _)| p)
+}
+
+/// [`resolve`], and the folders on the way (the folder's root and every existing folder above the last part) held in place in the returned
+/// [`Pin`]: each is looked at, then opened without following a link and judged again through the open handle, and stays open. Keep the
+/// `Pin` for as long as the path is used; until then no one can swap a folder of the path for a link to somewhere else.
+pub fn resolve_pinned(
+    root: &Root,
+    fs: &dyn Fs,
+    rel: &str,
+    must_exist: bool,
+) -> Result<(PathBuf, Pin), Code> {
     let parts = parts(rel)?;
     if parts.is_empty() {
-        return Ok(root.canonical().to_path_buf());
+        return Ok((root.canonical().to_path_buf(), Pin::none()));
     }
+    let mut pin = Pin::none();
+    pin.0
+        .push(fs.pin(root.canonical()).map_err(|_| Code::Denied)?);
     // every part is judged first, so what is refused is refused whether or not the folder has it
     for p in &parts {
         if name_problem(p).is_some() {
@@ -289,8 +393,11 @@ pub fn resolve(root: &Root, fs: &dyn Fs, rel: &str, must_exist: bool) -> Result<
                     return Err(Code::Denied);
                 }
                 is_dir = f.dir;
-                if i + 1 < parts.len() && !f.dir {
-                    return Err(Code::NotDir);
+                if i + 1 < parts.len() {
+                    if !f.dir {
+                        return Err(Code::NotDir);
+                    }
+                    pin.0.push(fs.pin(&cur).map_err(|_| Code::Denied)?);
                 }
             }
             None => {
@@ -311,7 +418,7 @@ pub fn resolve(root: &Root, fs: &dyn Fs, rel: &str, must_exist: bool) -> Result<
     if must_exist && !exists {
         return Err(Code::NotFound);
     }
-    Ok(cur)
+    Ok((cur, pin))
 }
 
 #[cfg(test)]
@@ -321,7 +428,24 @@ mod tests {
 
     /// A folder tree that is not on disk: path (in lower case, as NTFS compares) -> what it is.
     #[derive(Default)]
-    struct Fake(HashMap<String, Found>);
+    struct Fake {
+        m: HashMap<String, Found>,
+        /// The folders held open right now (what a Windows handle without delete sharing does).
+        pins: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        root: String,
+    }
+
+    /// A held folder; dropping it lets go.
+    struct Held(std::sync::Arc<std::sync::Mutex<Vec<String>>>, String);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let mut v = self.0.lock().unwrap();
+            if let Some(i) = v.iter().position(|k| *k == self.1) {
+                v.remove(i);
+            }
+        }
+    }
 
     fn key(p: &Path) -> String {
         p.to_string_lossy().to_lowercase()
@@ -333,16 +457,44 @@ mod tests {
             for part in rel.split('/') {
                 p.push(part);
             }
-            self.0.insert(key(&p), Found { dir, reparse });
+            self.m.insert(key(&p), Found { dir, reparse });
+        }
+
+        /// Rename or replace a folder, as a process on the same computer would: Windows refuses it while the folder, or anything inside it,
+        /// is held open without delete sharing.
+        fn swap(&self, root: &Root, rel: &str) -> Result<(), ()> {
+            let mut p = root.canonical().to_path_buf();
+            for part in rel.split('/') {
+                p.push(part);
+            }
+            let k = key(&p);
+            let held = self.pins.lock().unwrap().iter().any(|h| {
+                *h == k || h.starts_with(&format!("{k}/")) || h.starts_with(&format!("{k}\\"))
+            });
+            if held {
+                Err(())
+            } else {
+                Ok(())
+            }
         }
     }
 
     impl Fs for Fake {
         fn lookup(&self, path: &Path) -> io::Result<Option<Found>> {
-            Ok(self.0.get(&key(path)).copied())
+            Ok(self.m.get(&key(path)).copied())
         }
         fn lists(&self, dir: &Path, name: &str) -> bool {
-            self.0.contains_key(&key(&dir.join(name)))
+            self.m.contains_key(&key(&dir.join(name)))
+        }
+        fn pin(&self, dir: &Path) -> io::Result<Pinned> {
+            // what a swap between the look and the open does: the folder turns into a link
+            let ok =
+                key(dir) == self.root || self.m.get(&key(dir)).is_some_and(|f| f.dir && !f.reparse);
+            if !ok {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            self.pins.lock().unwrap().push(key(dir));
+            Ok(Box::new(Held(self.pins.clone(), key(dir))))
         }
         fn real(&self, path: &Path) -> io::Result<PathBuf> {
             // an entry the test says "lands outside" (see `hidden_link`) is mapped away from the folder
@@ -361,7 +513,10 @@ mod tests {
     }
 
     fn world(r: &Root) -> Fake {
-        let mut f = Fake::default();
+        let mut f = Fake {
+            root: key(r.canonical()),
+            ..Fake::default()
+        };
         f.add(r, "docs", true, false);
         f.add(r, "docs/a.txt", false, false);
         f.add(r, "notes.txt", false, false);
@@ -589,6 +744,61 @@ mod tests {
     }
 
     #[test]
+    fn the_folders_of_a_path_stay_held_so_a_swap_cannot_happen_between_the_check_and_the_use() {
+        let r = root("pin");
+        let f = world(&r);
+        let (p, pin) = resolve_pinned(&r, &f, "docs/a.txt", true).unwrap();
+        assert!(p.ends_with("a.txt"));
+        // the root and "docs" are held, the file is not (it is opened without following a link, see `open_read`)
+        assert_eq!(pin.len(), 2);
+        // a process on the same computer cannot rename or replace the folder (or the root) while the path is in use
+        assert_eq!(f.swap(&r, "docs"), Err(()));
+        assert_eq!(f.swap(&r, "docs/a.txt"), Ok(()));
+        // a path in a folder that is not held is open to a swap, and the pin guards exactly the path that was resolved
+        assert_eq!(f.swap(&r, "über"), Ok(()));
+        drop(pin);
+        assert_eq!(f.swap(&r, "docs"), Ok(()));
+        // a folder that is not what the walk saw when it is opened (swapped for a link in between) is refused
+        let mut g = world(&r);
+        g.add(&r, "swapped", true, true);
+        g.add(&r, "swapped/x.txt", false, false);
+        assert_eq!(
+            resolve_pinned(&r, &g, "swapped/x.txt", true).map(|_| ()),
+            Err(Code::Denied)
+        );
+        // a path of the top folder holds nothing but needs nothing
+        let (_, none) = resolve_pinned(&r, &f, "", false).unwrap();
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn a_file_swapped_for_a_link_after_the_check_is_not_opened() {
+        let d = std::env::temp_dir().join(format!("link-ntfs-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let outside =
+            std::env::temp_dir().join(format!("link-ntfs-outside-{}", std::process::id()));
+        std::fs::write(&outside, "outside").unwrap();
+        std::fs::write(d.join("sub/file"), "inside").unwrap();
+        let r = Root::open_for(&d, Vec::new(), true).unwrap();
+        let (p, _pin) = r.resolve_pinned("sub/file", true).unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut r.open_read(&p).unwrap(), &mut text).unwrap();
+        assert_eq!(text, "inside");
+        #[cfg(unix)]
+        {
+            // between the check and the open the file becomes a link to something outside
+            std::fs::remove_file(&p).unwrap();
+            std::os::unix::fs::symlink(&outside, &p).unwrap();
+            assert!(r.open_read(&p).is_err());
+            assert!(r.stat(&p).is_err());
+            assert!(r.resolve_pinned("sub/file", true).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
     fn reparse_points_are_refused_on_the_way_and_at_the_end() {
         let r = root("reparse");
         let f = world(&r);
@@ -694,6 +904,9 @@ mod tests {
             }
             fn real(&self, p: &Path) -> io::Result<PathBuf> {
                 Ok(p.to_path_buf())
+            }
+            fn pin(&self, _: &Path) -> io::Result<Pinned> {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
             }
         }
         let r = root("broken");

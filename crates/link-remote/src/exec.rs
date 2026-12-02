@@ -112,14 +112,28 @@ async fn handle(stream: Stream) {
             }
         }
     };
-    // Windows: everything the command starts is in a job, ended with it; and the wait below also wakes for `killed` and ends the command
-    // through its own handle, so a command that never joined the job still cannot outlive a closed stream.
+    // Windows: the command was created suspended; it joins its job (everything it starts is in it, ended with it) and only then runs. If the
+    // job cannot be made, or the command cannot join it, the command is ended and never runs: it fails closed. The wait below also wakes for
+    // `killed` and ends the command through its own handle.
     #[cfg(windows)]
-    let job = Arc::new(crate::winproc::Job::new());
-    #[cfg(windows)]
-    if let Some(h) = child.raw_handle() {
-        job.assign(h);
-    }
+    let job = match contain_command(&child) {
+        Ok(j) => Arc::new(j),
+        Err(e) => {
+            let _ = child.start_kill();
+            let _ = send(
+                &tx,
+                &Msg::Failed {
+                    code: 126,
+                    text: format!(
+                        "{}: could not be contained, so it was not run ({e})",
+                        argv[0]
+                    ),
+                },
+            )
+            .await;
+            return;
+        }
+    };
     #[cfg(windows)]
     let killed = Arc::new(tokio::sync::Notify::new());
     #[cfg(windows)]
@@ -274,9 +288,45 @@ fn windows_args(cmd: &mut tokio::process::Command, argv: &[String]) -> Result<()
     if argv.len() > 1 {
         cmd.raw_arg(wincmdline::args_line(&argv[1..]).map_err(|e| e.to_string())?);
     }
+    // suspended: it joins its job object before it runs (`contain`), so nothing it starts can be outside the job
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     Ok(())
+}
+
+/// Windows: make the job for a command that was created suspended, put the command in it, and let it run (`contain::release`).
+#[cfg(windows)]
+fn contain_command(child: &tokio::process::Child) -> std::io::Result<crate::winproc::Job> {
+    use crate::contain::{release, Suspended};
+    struct Held<'a> {
+        job: &'a crate::winproc::Job,
+        handle: std::os::windows::io::RawHandle,
+        pid: u32,
+    }
+    impl Suspended for Held<'_> {
+        fn assign(&self) -> std::io::Result<()> {
+            self.job.assign(self.handle)
+        }
+        fn resume(&self) -> std::io::Result<()> {
+            crate::winproc::resume_process(self.pid)
+        }
+        fn terminate(&self) {
+            self.job.kill();
+            // SAFETY: a process handle that is open for as long as `child` is.
+            unsafe { windows_sys::Win32::System::Threading::TerminateProcess(self.handle, 1) };
+        }
+    }
+    let job = crate::winproc::Job::new()?;
+    let (Some(handle), Some(pid)) = (child.raw_handle(), child.id()) else {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    };
+    release(&Held {
+        job: &job,
+        handle,
+        pid,
+    })?;
+    Ok(job)
 }
 
 async fn send(tx: &MsgSender, m: &Msg) -> link_core::Result<()> {

@@ -150,6 +150,37 @@ impl Root {
             .is_ignore()
     }
 
+    /// [`Root::resolve`], and on an NTFS folder the folders of the path held in place until the returned [`crate::ntfs::Pin`] is dropped
+    /// (nothing is held on other folders). Keep the pin for as long as the path is used.
+    pub fn resolve_pinned(
+        &self,
+        rel: &str,
+        must_exist: bool,
+    ) -> Result<(PathBuf, crate::ntfs::Pin), Code> {
+        if self.ntfs {
+            return crate::ntfs::resolve_pinned(self, &crate::ntfs::RealFs, rel, must_exist);
+        }
+        Ok((self.resolve(rel, must_exist)?, crate::ntfs::Pin::none()))
+    }
+
+    /// Open a resolved path for reading. On an NTFS folder a link is not followed and the open handle is asked whether it is one.
+    pub fn open_read(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        if self.ntfs {
+            crate::ntfs::open_read(path)
+        } else {
+            std::fs::File::open(path)
+        }
+    }
+
+    /// What is at a resolved path (a link is refused on an NTFS folder, followed on the others, as before).
+    pub fn stat(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+        if self.ntfs {
+            crate::ntfs::stat(path)
+        } else {
+            std::fs::metadata(path)
+        }
+    }
+
     /// Validate a path from the other side and map it to a real path. `must_exist` false allows
     /// the last component to be missing (create, rename target).
     pub fn resolve(&self, rel: &str, must_exist: bool) -> Result<PathBuf, Code> {
