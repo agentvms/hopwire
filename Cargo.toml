@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/link-core", "crates/link-files", "crates/link-remote", "crates/link-mount", "crates/link-stun", "crates/link-hub", "crates/link-host", "crates/avr", "crates/hopwire"]
 
 [workspace.package]
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 publish = false
 

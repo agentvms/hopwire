@@ -4,6 +4,7 @@
 //! the person-side service that answers the machine's requests.
 
 pub mod limits;
+pub mod ntfs;
 pub mod proto;
 pub mod root;
 pub mod serve;

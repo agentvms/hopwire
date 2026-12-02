@@ -293,16 +293,16 @@ async fn handle(
         }
         Request::Put { path, base, mode } => put(&root, &mut m, &path, base, mode).await,
         Request::Mkdir { path } => {
-            let r = match root.resolve(&path, false) {
-                Ok(p) => tokio::fs::create_dir(p).await.map_err(|e| code_of(&e)),
+            let r = match root.resolve_pinned(&path, false) {
+                Ok((p, _pin)) => tokio::fs::create_dir(p).await.map_err(|e| code_of(&e)),
                 Err(c) => Err(c),
             };
             reply(&m, r.map_or_else(Reply::Err, |_| Reply::Ok)).await;
         }
         Request::Remove { path } => {
-            let r = match root.resolve(&path, true) {
-                Ok(p) if p == root.canonical() => Err(Code::Denied),
-                Ok(p) => match tokio::fs::symlink_metadata(&p).await {
+            let r = match root.resolve_pinned(&path, true) {
+                Ok((p, _)) if p == root.canonical() => Err(Code::Denied),
+                Ok((p, _pin)) => match tokio::fs::symlink_metadata(&p).await {
                     Ok(md) if md.is_dir() => {
                         tokio::fs::remove_dir(&p).await.map_err(|e| code_of(&e))
                     }
@@ -314,8 +314,13 @@ async fn handle(
             reply(&m, r.map_or_else(Reply::Err, |_| Reply::Ok)).await;
         }
         Request::Rename { from, to } => {
-            let r = match (root.resolve(&from, true), root.resolve(&to, false)) {
-                (Ok(a), Ok(b)) if a != root.canonical() && b != root.canonical() => {
+            let r = match (
+                root.resolve_pinned(&from, true),
+                root.resolve_pinned(&to, false),
+            ) {
+                (Ok((a, _pin_a)), Ok((b, _pin_b)))
+                    if a != root.canonical() && b != root.canonical() =>
+                {
                     let r2 = root.clone();
                     let (f2, t2) = (from.clone(), to.clone());
                     let ok = tokio::task::spawn_blocking(move || r2.check_move(&f2, &t2))
@@ -360,8 +365,9 @@ async fn tree(root: &Arc<Root>, m: &MsgStream) {
 
 async fn read(root: &Root, m: &MsgStream, path: &str, offset: u64, len: u64) {
     let opened = async {
-        let p = root.resolve(path, true)?;
-        let f = tokio::fs::File::open(&p).await.map_err(|e| code_of(&e))?;
+        let (p, _pin) = root.resolve_pinned(path, true)?;
+        let f = root.open_read(&p).map_err(|e| code_of(&e))?;
+        let f = tokio::fs::File::from_std(f);
         let md = f.metadata().await.map_err(|e| code_of(&e))?;
         if md.is_dir() {
             return Err(Code::IsDir);
@@ -451,8 +457,9 @@ async fn put(
     base: Option<crate::proto::Version>,
     mode: u32,
 ) {
-    let target = match root.resolve(path, false) {
-        Ok(p) if p != root.canonical() => p,
+    // the folders of the path stay held until the file is in place
+    let (target, _pin) = match root.resolve_pinned(path, false) {
+        Ok((p, pin)) if p != root.canonical() => (p, pin),
         Ok(_) => return drain_and_fail(m, Code::Denied).await,
         Err(c) => return drain_and_fail(m, c).await,
     };
@@ -490,14 +497,12 @@ async fn put(
             tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode & 0o777)).await;
     }
     let _ = mode;
-    let current = tokio::fs::metadata(&target)
-        .await
-        .ok()
-        .map(|md| crate::root::entry_from("", &md).version);
-    let is_dir = tokio::fs::metadata(&target)
-        .await
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
+    // (a link at the target is not looked through on an NTFS folder: renaming over it replaces the link, never what it points at)
+    let there = root.stat(&target).ok();
+    let current = there
+        .as_ref()
+        .map(|md| crate::root::entry_from("", md).version);
+    let is_dir = there.as_ref().is_some_and(std::fs::Metadata::is_dir);
     if is_dir {
         let _ = tokio::fs::remove_file(&tmp).await;
         reply(m, Reply::Err(Code::IsDir)).await;

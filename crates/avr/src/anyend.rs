@@ -255,9 +255,6 @@ pub fn allow(
             bin()
         ));
     }
-    if cfg!(windows) && thing == Thing::Shell {
-        return Err("a shell, commands and copies into a Windows computer are not available yet; ports can be allowed".into());
-    }
     peers::find(dir, peer)?; // an unknown name is said before anything is asked
     if !asker.is_terminal() {
         return Err(format!(

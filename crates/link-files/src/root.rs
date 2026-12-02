@@ -22,6 +22,8 @@ pub const TMP_PREFIX: &str = ".link-tmp-";
 pub struct Root {
     path: PathBuf,
     canon: PathBuf,
+    /// The folder is on NTFS: paths are judged by `crate::ntfs` (device names, streams, aliases, reparse points, letter case).
+    ntfs: bool,
     /// Extra always-hidden lines (gitignore syntax, anchored at the folder) the owner of this side adds to [`ALWAYS_HIDDEN`].
     hidden: Vec<String>,
     ignore: std::sync::RwLock<Gitignore>,
@@ -45,6 +47,19 @@ pub const ALWAYS_HIDDEN: &[&str] = &[
     ".env*",
     "**/.docker/config.json",
     "**/.config/gcloud",
+    // Windows: browser profiles, saved credentials and the user's registry hive
+    "**/AppData/Local/Google/Chrome*",
+    "**/AppData/Local/Chromium",
+    "**/AppData/Local/BraveSoftware",
+    "**/AppData/Local/Microsoft/Edge*",
+    "**/AppData/Local/Microsoft/Credentials",
+    "**/AppData/Roaming/Mozilla",
+    "**/AppData/Roaming/Opera*",
+    "**/AppData/Roaming/gnupg",
+    "**/AppData/Roaming/Microsoft/Credentials",
+    "**/AppData/Roaming/Microsoft/Protect",
+    "**/AppData/Roaming/Microsoft/Vault",
+    "NTUSER.DAT*",
     // browser profiles (cookies, saved logins)
     ".mozilla",
     ".librewolf",
@@ -67,7 +82,7 @@ pub const ALWAYS_HIDDEN: &[&str] = &[
     "**/Library/Application Support/Microsoft Edge*",
 ];
 
-fn build_ignore(root: &Path, extra: &[String]) -> Gitignore {
+fn build_ignore(root: &Path, extra: &[String], ntfs: bool) -> Gitignore {
     let mut b = GitignoreBuilder::new(root);
     let _ = b.case_insensitive(true);
     for p in ALWAYS_HIDDEN {
@@ -76,7 +91,8 @@ fn build_ignore(root: &Path, extra: &[String]) -> Gitignore {
     for p in extra {
         let _ = b.add_line(None, p);
     }
-    let _ = b.case_insensitive(false);
+    // NTFS does not tell `Node_Modules` from `node_modules`: on it every line is matched without regard to case
+    let _ = b.case_insensitive(ntfs);
     let _ = b.add_line(None, "node_modules/");
     let _ = b.add_line(None, IGNORE_FILE);
     let _ = b.add_line(None, &format!("{TMP_PREFIX}*"));
@@ -92,6 +108,12 @@ impl Root {
     /// Like [`Root::open`], with more names hidden at any time the same way [`ALWAYS_HIDDEN`] are (the machine hides
     /// its own key and device list when it serves a folder that holds them).
     pub fn open_hiding(path: &Path, hidden: Vec<String>) -> std::io::Result<Root> {
+        Root::open_for(path, hidden, cfg!(windows))
+    }
+
+    /// Like [`Root::open_hiding`], saying whether the folder is judged by the NTFS rules (`crate::ntfs`). `open_hiding` says yes on Windows
+    /// and no elsewhere; this exists so the NTFS rules are tested everywhere.
+    pub fn open_for(path: &Path, hidden: Vec<String>, ntfs: bool) -> std::io::Result<Root> {
         let canon = path.canonicalize()?;
         if !canon.is_dir() {
             return Err(std::io::Error::new(
@@ -100,7 +122,8 @@ impl Root {
             ));
         }
         Ok(Root {
-            ignore: std::sync::RwLock::new(build_ignore(&canon, &hidden)),
+            ignore: std::sync::RwLock::new(build_ignore(&canon, &hidden, ntfs)),
+            ntfs,
             hidden,
             path: path.to_path_buf(),
             canon,
@@ -117,7 +140,7 @@ impl Root {
 
     /// Re-read the ignore file (it changed).
     pub fn reload_ignore(&self) {
-        *self.ignore.write().unwrap() = build_ignore(&self.canon, &self.hidden);
+        *self.ignore.write().unwrap() = build_ignore(&self.canon, &self.hidden, self.ntfs);
     }
 
     /// Is this relative path (already validated) ignored, or inside an ignored directory?
@@ -127,9 +150,43 @@ impl Root {
             .is_ignore()
     }
 
+    /// [`Root::resolve`], and on an NTFS folder the folders of the path held in place until the returned [`crate::ntfs::Pin`] is dropped
+    /// (nothing is held on other folders). Keep the pin for as long as the path is used.
+    pub fn resolve_pinned(
+        &self,
+        rel: &str,
+        must_exist: bool,
+    ) -> Result<(PathBuf, crate::ntfs::Pin), Code> {
+        if self.ntfs {
+            return crate::ntfs::resolve_pinned(self, &crate::ntfs::RealFs, rel, must_exist);
+        }
+        Ok((self.resolve(rel, must_exist)?, crate::ntfs::Pin::none()))
+    }
+
+    /// Open a resolved path for reading. On an NTFS folder a link is not followed and the open handle is asked whether it is one.
+    pub fn open_read(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        if self.ntfs {
+            crate::ntfs::open_read(path)
+        } else {
+            std::fs::File::open(path)
+        }
+    }
+
+    /// What is at a resolved path (a link is refused on an NTFS folder, followed on the others, as before).
+    pub fn stat(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+        if self.ntfs {
+            crate::ntfs::stat(path)
+        } else {
+            std::fs::metadata(path)
+        }
+    }
+
     /// Validate a path from the other side and map it to a real path. `must_exist` false allows
     /// the last component to be missing (create, rename target).
     pub fn resolve(&self, rel: &str, must_exist: bool) -> Result<PathBuf, Code> {
+        if self.ntfs {
+            return crate::ntfs::resolve(self, &crate::ntfs::RealFs, rel, must_exist);
+        }
         let rel = clean(rel)?;
         if rel.is_empty() {
             return Ok(self.canon.clone());
