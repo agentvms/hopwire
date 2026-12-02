@@ -96,12 +96,17 @@ pub fn plain_windows_path(p: &Path) -> PathBuf {
 /// A drive-letter path (`C:\Users\Ann`) or a UNC path (`\\server\share`), whatever system this is compiled for.
 pub fn is_absolute_windows(p: &Path) -> bool {
     let s = p.to_string_lossy();
-    is_windows_drive_path(&s) || is_unc(&s)
+    // a bare `C:` is a drive-letter *argument* for `cp` (is_windows_drive_path), but as a place it means "the current folder on C": not a full path
+    (is_windows_drive_path(&s) && s.len() > 2) || is_unc(&s)
 }
 
+/// `\\server\share` (and anything below it): both the server and the share are named. `\\`, `\\server` and `\\server\` are not places.
 fn is_unc(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() > 2 && b[0] == b'\\' && b[1] == b'\\'
+    let Some(rest) = s.strip_prefix(r"\\") else {
+        return false;
+    };
+    let mut parts = rest.split('\\');
+    matches!((parts.next(), parts.next()), (Some(server), Some(share)) if !server.is_empty() && !share.is_empty())
 }
 
 /// `C:\x`, `c:/x` or `C:` (a letter, a colon, and a slash or the end): a path on a drive, not `name:path` of a machine.
@@ -197,6 +202,12 @@ mod tests {
             vec![("APPDATA", "")],
             vec![("APPDATA", "Roaming")],
             vec![("APPDATA", r"\Users\Ann")],
+            vec![("APPDATA", "C:")],
+            vec![("APPDATA", "c:")],
+            vec![("APPDATA", r"\\")],
+            vec![("APPDATA", r"\\server")],
+            vec![("APPDATA", r"\\server\")],
+            vec![("APPDATA", r"\\\share")],
             vec![("HOME", "/home/ann"), ("USERPROFILE", r"C:\Users\Ann")],
         ] {
             let e = config_dir(&Fake::windows(&env), &words()).unwrap_err();
@@ -247,7 +258,17 @@ mod tests {
             assert!(!is_windows_drive_path(no), "{no}");
         }
         assert!(is_absolute_windows(Path::new(r"\\server\share\x")));
+        assert!(is_absolute_windows(Path::new(r"\\server\share")));
+        assert!(!is_absolute_windows(Path::new(r"\\server\")));
+        assert!(!is_absolute_windows(Path::new(r"\\server")));
         assert!(is_absolute_windows(Path::new(r"C:\x")));
+        assert!(is_absolute_windows(Path::new(r"C:\")));
+        assert!(is_absolute_windows(Path::new("C:/")));
+        assert!(!is_absolute_windows(Path::new("C:")));
+        assert!(
+            is_windows_drive_path("C:"),
+            "cp still reads a bare C: as a drive"
+        );
         assert!(!is_absolute_windows(Path::new(r"\x")));
         assert!(!is_absolute_windows(Path::new(r"x\y")));
     }

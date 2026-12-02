@@ -454,7 +454,7 @@ pub async fn copy(
             upload(stream, sources, dest, recursive, &mut on).await
         }
         Plan::Down { paths, dest } => {
-            let hint = dest.ends_with('/');
+            let hint = link_remote::cp::dest_names_a_folder(&dest);
             download(
                 stream,
                 paths,

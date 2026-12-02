@@ -32,14 +32,23 @@ impl<H: TaskHost> TaskScheduler<H> {
         TaskScheduler { host, dir }
     }
 
-    fn xml_path(&self, machine: Option<&str>) -> Result<PathBuf, String> {
-        Ok(self.dir.join(format!("{}.xml", task_name(machine)?)))
+    /// The name of this user's task. Task names are one list for the whole computer, so the user's SID is part of the name: two accounts
+    /// on one computer each have their own task, and neither can install over, stop or remove the other's.
+    fn task(&self, machine: Option<&str>) -> Result<String, String> {
+        task_name(machine, &self.host.user_sid()?)
+    }
+
+    fn xml_path(&self, task: &str) -> PathBuf {
+        self.dir.join(format!("{task}.xml"))
     }
 }
 
-/// The task's name: the service's label (`<program>.<machine id>`, or `<program>.host` for the paired computers' service). Only letters, digits,
-/// `.`, `-` and `_` are allowed, so the name is one plain word to the Task Scheduler.
-pub fn task_name(machine: Option<&str>) -> Result<String, String> {
+/// The task's name: the service's label (`<program>.<machine id>`, or `<program>.host` for the paired computers' service), a dot, and the SID of the
+/// user it is for (`link.host.S-1-5-21-...`). Only letters, digits, `.`, `-` and `_` are allowed, so the name is one plain word to the Task Scheduler.
+pub fn task_name(machine: Option<&str>, sid: &str) -> Result<String, String> {
+    if !link_core::acl::is_sid(sid) {
+        return Err("the account's identifier is not in a form that can be used".into());
+    }
     let n = label(machine);
     if n.is_empty()
         || !n
@@ -50,7 +59,7 @@ pub fn task_name(machine: Option<&str>) -> Result<String, String> {
             "{n:?} cannot be used as the name of a scheduled task"
         ));
     }
-    Ok(n)
+    Ok(format!("{n}.{sid}"))
 }
 
 /// The argument vectors for `schtasks.exe`, in one place so a test pins them exactly.
@@ -192,10 +201,10 @@ pub fn utf16le_with_bom(text: &str) -> Vec<u8> {
 impl<H: TaskHost> ServiceManager for TaskScheduler<H> {
     fn install(&self, def: &ServiceDef) -> Result<(), String> {
         let machine = def.machine.as_deref();
-        let task = task_name(machine)?;
         let sid = self.host.user_sid()?;
+        let task = task_name(machine, &sid)?;
         let bytes = utf16le_with_bom(&task_xml(def, &sid)?);
-        let path = self.xml_path(machine)?;
+        let path = self.xml_path(&task);
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
         if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
             std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -214,7 +223,7 @@ impl<H: TaskHost> ServiceManager for TaskScheduler<H> {
     }
 
     fn stop(&self, machine: Option<&str>) -> Result<(), String> {
-        let task = task_name(machine)?;
+        let task = self.task(machine)?;
         if matches!(self.state(machine), State::NotInstalled) {
             return Ok(());
         }
@@ -223,13 +232,14 @@ impl<H: TaskHost> ServiceManager for TaskScheduler<H> {
         if !ok {
             return Err(format!("schtasks could not remove the task ({out})"));
         }
-        let _ = std::fs::remove_file(self.xml_path(machine)?);
+        let _ = std::fs::remove_file(self.xml_path(&task));
         Ok(())
     }
 
     fn state(&self, machine: Option<&str>) -> State {
-        let Ok(task) = task_name(machine) else {
-            return State::NotInstalled;
+        let task = match self.task(machine) {
+            Ok(t) => t,
+            Err(e) => return State::Unknown(e),
         };
         match self.host.schtasks(&argv::query(&task)) {
             // not found: the tool exits non-zero
@@ -306,6 +316,7 @@ mod tests {
     use std::sync::Mutex;
 
     const SID: &str = "S-1-5-21-111-222-333-1001";
+    const TASK: &str = "link.host.S-1-5-21-111-222-333-1001";
 
     /// A Task Scheduler made up for a test: records every call and answers from a list.
     struct Fake {
@@ -415,12 +426,21 @@ mod tests {
 
     #[test]
     fn the_task_is_named_like_the_other_services_and_is_one_plain_word() {
-        assert_eq!(task_name(Some("host")).unwrap(), "link.host");
-        assert_eq!(task_name(Some("ab12")).unwrap(), "link.ab12");
-        assert_eq!(task_name(None).unwrap(), "link");
-        assert!(task_name(Some("a b")).is_err());
-        assert!(task_name(Some("x\\y")).is_err());
-        assert!(task_name(Some("x&y")).is_err());
+        assert_eq!(task_name(Some("host"), SID).unwrap(), TASK);
+        assert_eq!(
+            task_name(Some("ab12"), SID).unwrap(),
+            "link.ab12.S-1-5-21-111-222-333-1001"
+        );
+        assert_eq!(
+            task_name(None, SID).unwrap(),
+            "link.S-1-5-21-111-222-333-1001"
+        );
+        assert!(task_name(Some("a b"), SID).is_err());
+        assert!(task_name(Some("x\\y"), SID).is_err());
+        assert!(task_name(Some("x&y"), SID).is_err());
+        for bad in ["", "alice", "S-1-5-21\\x", "S-1-5-21 x", "S-1-5-21-1&calc"] {
+            assert!(task_name(Some("host"), bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -430,13 +450,13 @@ mod tests {
         let m = TaskScheduler::new(&fake, d.clone());
         m.install(&def(r"C:\Tools\hopwire.exe", None, Some("host")))
             .unwrap();
-        let xml = d.join("link.host.xml").display().to_string();
+        let xml = d.join(format!("{TASK}.xml")).display().to_string();
         assert_eq!(
             fake.calls(),
             vec![
-                vec!["/End", "/TN", "link.host"],
-                vec!["/Create", "/TN", "link.host", "/XML", xml.as_str(), "/F"],
-                vec!["/Run", "/TN", "link.host"],
+                vec!["/End", "/TN", TASK],
+                vec!["/Create", "/TN", TASK, "/XML", xml.as_str(), "/F"],
+                vec!["/Run", "/TN", TASK],
             ]
         );
         assert_eq!(m.state(Some("host")), State::Stopped); // "Ready": installed, not running now
@@ -447,13 +467,13 @@ mod tests {
         assert_eq!(
             fake.calls(),
             vec![
-                vec!["/Query", "/TN", "link.host", "/FO", "CSV", "/NH"],
-                vec!["/End", "/TN", "link.host"],
-                vec!["/Delete", "/TN", "link.host", "/F"],
+                vec!["/Query", "/TN", TASK, "/FO", "CSV", "/NH"],
+                vec!["/End", "/TN", TASK],
+                vec!["/Delete", "/TN", TASK, "/F"],
             ]
         );
         assert!(
-            !d.join("link.host.xml").exists(),
+            !d.join(format!("{TASK}.xml")).exists(),
             "the file goes with the task"
         );
         assert_eq!(m.state(Some("host")), State::NotInstalled);
@@ -462,6 +482,91 @@ mod tests {
         m.stop(Some("host")).unwrap();
         assert_eq!(fake.calls().len(), 1);
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// One computer's Task Scheduler, shared by two accounts: tasks by name, the calls each account made, and who is asking.
+    struct Shared {
+        tasks: Mutex<std::collections::HashMap<String, String>>,
+        calls: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    struct Account<'a> {
+        sid: &'a str,
+        shared: &'a Shared,
+    }
+
+    impl TaskHost for Account<'_> {
+        fn schtasks(&self, args: &[String]) -> Result<(bool, String), String> {
+            self.shared
+                .calls
+                .lock()
+                .unwrap()
+                .push((self.sid.to_string(), args.to_vec()));
+            let mut tasks = self.shared.tasks.lock().unwrap();
+            let name = args.get(2).cloned().unwrap_or_default();
+            match args[0].as_str() {
+                // the real tool: the name is one list for the whole computer, and one account cannot replace another's task
+                "/Create" if tasks.contains_key(&name) && !name.contains(self.sid) => {
+                    Ok((false, "ERROR: Access is denied.".into()))
+                }
+                "/Create" => {
+                    tasks.insert(name, "Ready".into());
+                    Ok((true, "SUCCESS".into()))
+                }
+                "/Delete" => Ok((tasks.remove(&name).is_some(), String::new())),
+                "/Query" => match tasks.get(&name) {
+                    Some(s) => Ok((true, format!("\"\\{name}\",\"N/A\",\"{s}\""))),
+                    None => Ok((false, "ERROR: not found".into())),
+                },
+                _ => Ok((true, String::new())),
+            }
+        }
+        fn user_sid(&self) -> Result<String, String> {
+            Ok(self.sid.into())
+        }
+    }
+
+    #[test]
+    fn two_accounts_on_one_computer_have_tasks_of_their_own() {
+        const ANN: &str = "S-1-5-21-111-222-333-1001";
+        const BOB: &str = "S-1-5-21-111-222-333-1002";
+        let shared = Shared {
+            tasks: Mutex::new(Default::default()),
+            calls: Mutex::new(Vec::new()),
+        };
+        let (da, db) = (tmp("ann"), tmp("bob"));
+        let ann = TaskScheduler::new(
+            Account {
+                sid: ANN,
+                shared: &shared,
+            },
+            da.clone(),
+        );
+        let bob = TaskScheduler::new(
+            Account {
+                sid: BOB,
+                shared: &shared,
+            },
+            db.clone(),
+        );
+        let d = def(r"C:\Tools\hopwire.exe", None, Some("host"));
+        ann.install(&d).unwrap();
+        bob.install(&d).unwrap(); // not "access denied": a different name
+        assert_eq!(shared.tasks.lock().unwrap().len(), 2);
+        // every call an account made names a task with its own SID, and only that
+        for (who, args) in shared.calls.lock().unwrap().iter() {
+            assert!(args[2].ends_with(who.as_str()), "{who} touched {}", args[2]);
+        }
+        // one account removing its task leaves the other's alone
+        bob.stop(Some("host")).unwrap();
+        assert_eq!(ann.state(Some("host")), State::Stopped);
+        assert_eq!(bob.state(Some("host")), State::NotInstalled);
+        assert!(da.join(format!("link.host.{ANN}.xml")).exists());
+        assert!(!db.join(format!("link.host.{BOB}.xml")).exists());
+        ann.stop(Some("host")).unwrap();
+        assert!(shared.tasks.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(da);
+        let _ = std::fs::remove_dir_all(db);
     }
 
     #[test]
@@ -606,14 +711,14 @@ mod tests {
         let m = TaskScheduler::new(&fake, d.clone());
         let def = def(r"C:\Tools\hopwire.exe", None, Some("host"));
         m.install(&def).unwrap();
-        let written = std::fs::metadata(d.join("link.host.xml"))
+        let written = std::fs::metadata(d.join(format!("{TASK}.xml")))
             .unwrap()
             .modified()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         m.install(&def).unwrap();
         assert_eq!(
-            std::fs::metadata(d.join("link.host.xml"))
+            std::fs::metadata(d.join(format!("{TASK}.xml")))
                 .unwrap()
                 .modified()
                 .unwrap(),

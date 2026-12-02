@@ -550,6 +550,16 @@ impl Receiver {
     }
 }
 
+/// Whether a destination the person typed on THIS computer names a folder by its last character: `/` anywhere, and `\` on Windows (where it is a separator;
+/// on Unix a backslash is an ordinary letter of a name).
+pub fn dest_names_a_folder(dest: &str) -> bool {
+    names_a_folder(dest, cfg!(windows))
+}
+
+fn names_a_folder(dest: &str, windows: bool) -> bool {
+    dest.ends_with('/') || (windows && dest.ends_with('\\'))
+}
+
 /// Where a copy lands, from the destination the person gave and the number of top-level items.
 fn plan_dest(
     dest: &Path,
@@ -835,6 +845,41 @@ mod tests {
         let d = std::env::temp_dir().join(format!("cp-win-names-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         Receiver::new(Place::Guarded(Root::open(&d).unwrap()), None)
+    }
+
+    #[test]
+    fn a_trailing_separator_names_a_folder_and_a_backslash_only_on_windows() {
+        for (dest, win, unix) in [
+            ("out/", true, true),
+            ("C:/out/", true, true),
+            ("C:\\new-folder\\", true, false),
+            (".\\new-folder\\", true, false),
+            ("new-folder", false, false),
+            ("C:\\new-folder", false, false),
+        ] {
+            assert_eq!(names_a_folder(dest, true), win, "{dest} on Windows");
+            assert_eq!(names_a_folder(dest, false), unix, "{dest} elsewhere");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_does_not_exist_yet_is_made_when_the_destination_ends_in_a_separator() {
+        let base = std::env::temp_dir().join(format!("cp-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dest = base.join("new-folder");
+        // with the hint: the folder is made and the file keeps its name inside it
+        let (into, rename) = plan_dest(&dest, true, 1).unwrap();
+        assert_eq!((into.as_path(), rename), (dest.as_path(), None));
+        assert!(dest.is_dir());
+        // without it, one item takes the name
+        let other = base.join("renamed.txt");
+        let (into, rename) = plan_dest(&other, false, 1).unwrap();
+        assert_eq!(
+            (into.as_path(), rename.as_deref()),
+            (base.as_path(), Some("renamed.txt"))
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
