@@ -379,12 +379,17 @@ pub fn resolve_pinned(
     let mut cur = root.canonical().to_path_buf();
     let mut exists = true;
     let mut is_dir = true;
+    // a folder on the way that is not there: nothing could hold it, so no path is handed out for it (see below)
+    let mut missing_on_the_way = false;
     for (i, name) in parts.iter().enumerate() {
         if looks_like_short_name(name) && !(exists && fs.lists(&cur, name)) {
             return Err(Code::Denied);
         }
         cur.push(name);
         if !exists {
+            if i + 1 < parts.len() {
+                missing_on_the_way = true;
+            }
             continue;
         }
         match fs.lookup(&cur).map_err(|_| Code::Denied)? {
@@ -403,6 +408,9 @@ pub fn resolve_pinned(
             None => {
                 exists = false;
                 is_dir = false;
+                if i + 1 < parts.len() {
+                    missing_on_the_way = true;
+                }
             }
         }
     }
@@ -416,6 +424,12 @@ pub fn resolve_pinned(
         return Err(Code::Denied);
     }
     if must_exist && !exists {
+        return Err(Code::NotFound);
+    }
+    // A folder on the way that is missing cannot be held, so a link made at that name before the caller uses the path would be
+    // followed out of the share. No operation here creates a folder on the way (mkdir and put need the parent to be there), so the
+    // answer is the one they would give anyway: not found.
+    if missing_on_the_way {
         return Err(Code::NotFound);
     }
     Ok((cur, pin))
@@ -772,6 +786,54 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_folder_on_the_way_is_not_handed_out_because_it_cannot_be_held() {
+        let r = root("missing-mid");
+        let f = world(&r);
+        // "docs/new" is not there: a link made at that name between the check and the create would send the write out of the share
+        for p in ["docs/new/x.txt", "docs/new/deeper/x.txt", "nothing/x.txt"] {
+            assert_eq!(
+                resolve_pinned(&r, &f, p, false).map(|_| ()),
+                Err(Code::NotFound),
+                "{p:?}"
+            );
+        }
+        // a missing last part under a held folder is still fine: its parent is held
+        let (p, pin) = resolve_pinned(&r, &f, "docs/new.txt", false).unwrap();
+        assert!(p.ends_with("new.txt"));
+        assert_eq!(pin.len(), 2);
+        // what is refused stays refused first, whether or not the folder has it
+        assert_eq!(
+            resolve_pinned(&r, &f, "docs/con/x.txt", false).map(|_| ()),
+            Err(Code::Denied)
+        );
+    }
+
+    #[test]
+    fn a_link_made_at_a_missing_folder_after_the_check_is_never_followed() {
+        let d = std::env::temp_dir().join(format!("link-ntfs-mid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let outside =
+            std::env::temp_dir().join(format!("link-ntfs-mid-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        let r = Root::open_for(&d, Vec::new(), true).unwrap();
+        // before the link exists the answer is already "not found", so there is no path to use afterwards
+        assert_eq!(
+            r.resolve_pinned("sub/gap/file", false).map(|_| ()),
+            Err(Code::NotFound)
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, d.join("sub/gap")).unwrap();
+            assert!(r.resolve_pinned("sub/gap/file", false).is_err());
+        }
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
     fn a_file_swapped_for_a_link_after_the_check_is_not_opened() {
         let d = std::env::temp_dir().join(format!("link-ntfs-swap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -865,7 +927,10 @@ mod tests {
     #[test]
     fn windows_secrets_are_hidden_like_the_unix_ones() {
         let r = root("secrets");
-        let f = world(&r);
+        let mut f = world(&r);
+        f.add(&r, "AppData", true, false);
+        f.add(&r, "AppData/Roaming", true, false);
+        f.add(&r, "AppData/Roaming/Code", true, false);
         for hidden in [
             "AppData/Local/Google/Chrome/User Data/Default/Login Data",
             "appdata/local/google/chrome beta/x",
@@ -926,7 +991,7 @@ mod tests {
         }
         let r = Root::open_for(&d, Vec::new(), true).unwrap();
         assert!(r.resolve("sub/f.txt", true).is_ok());
-        assert!(r.resolve("SUB/F.TXT", false).is_ok());
+        assert!(r.resolve("sub/F.TXT", false).is_ok());
         assert_eq!(r.resolve("sub/NUL", false), Err(Code::Denied));
         #[cfg(unix)]
         {
