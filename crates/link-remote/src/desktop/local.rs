@@ -201,10 +201,13 @@ impl Inner {
             .map_err(|_| "no answer from the machine".to_string())??;
         let (tx, mut rx) = msg::split(stream);
         let tx = Arc::new(tx);
-        tx.send(&first.encode())
-            .await
-            .map_err(|_| "lost the connection to the machine".to_string())?;
-        match tokio::time::timeout(OPEN_WAIT, rx.recv()).await {
+        // A machine that does not know the channel closes it at once, and under load that can beat our first
+        // write: a failed write on a channel we just opened is the same answer as a close with no reply.
+        let answer = match tx.send(&first.encode()).await {
+            Ok(()) => tokio::time::timeout(OPEN_WAIT, rx.recv()).await,
+            Err(_) => Ok(None),
+        };
+        match answer {
             Ok(Some(raw)) => match Msg::decode(&raw) {
                 Some(Msg::Ready) => Ok((tx, rx)),
                 Some(Msg::Failed(t)) => Err(t),
@@ -511,10 +514,13 @@ pub async fn probe(open: &OpenFn) -> Result<(), String> {
         .await
         .map_err(|_| "no answer from the machine".to_string())??;
     let (tx, mut rx) = msg::split(stream);
-    tx.send(&Msg::OpenHttp.encode())
-        .await
-        .map_err(|_| "lost the connection to the machine".to_string())?;
-    match tokio::time::timeout(OPEN_WAIT, rx.recv()).await {
+    // A machine that does not know the channel closes it at once, and under load that can beat our first write:
+    // a failed write on a channel we just opened is the same answer as a close with no reply.
+    let answer = match tx.send(&Msg::OpenHttp.encode()).await {
+        Ok(()) => tokio::time::timeout(OPEN_WAIT, rx.recv()).await,
+        Err(_) => Ok(None),
+    };
+    match answer {
         Ok(Some(raw)) => match Msg::decode(&raw) {
             Some(Msg::Ready) => Ok(()),
             Some(Msg::Failed(t)) => Err(t),

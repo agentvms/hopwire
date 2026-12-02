@@ -867,10 +867,13 @@ async fn probe(conn: &remote::Conn) -> Result<(), String> {
         offset: 0,
         len: 0,
     };
-    m.send(&ask.encode())
-        .await
-        .map_err(|_| "lost the connection to the cloud machine".to_string())?;
-    match tokio::time::timeout(Duration::from_secs(10), m.recv()).await {
+    // A program that does not know the channel closes it at once, and under load that can beat our first write:
+    // a failed write on a channel we just opened is the same answer as a close with no reply.
+    let answer = match m.send(&ask.encode()).await {
+        Ok(()) => tokio::time::timeout(Duration::from_secs(10), m.recv()).await,
+        Err(_) => Ok(None),
+    };
+    match answer {
         Ok(Some(b)) if Reply::decode(&b).is_some() => Ok(()),
         Ok(Some(_)) => Ok(()),
         Ok(None) => Err(match link_remote::connect::far_end() {
