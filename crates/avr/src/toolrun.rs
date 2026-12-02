@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// What a tool did: whether it succeeded, and what it said (cleaned, in full: a list is read from it).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Done {
     pub ok: bool,
     /// The exit status, when the system gives one.
@@ -79,8 +79,19 @@ pub fn run(
             Err(e) => return Err(format!("{}: {e}", program.display())),
         }
     };
-    let mut said = std::fs::read_to_string(scratch).unwrap_or_default();
+    // Bytes, not text: a console tool speaks the computer's OEM code page, and one accented byte in a heading must not erase the rows around it.
+    // What cannot be read at all is an error, never an empty answer (an empty list would read as "nothing is open").
+    let bytes = std::fs::read(scratch).map_err(|e| {
+        let _ = std::fs::remove_file(scratch);
+        format!(
+            "cannot read what {} said: {e}",
+            program
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+        )
+    })?;
     let _ = std::fs::remove_file(scratch);
+    let mut said = String::from_utf8_lossy(&bytes).into_owned();
     for c in clean.iter().filter(|c| !c.is_empty()) {
         said = said.replace(c, "(local address)");
     }

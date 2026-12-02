@@ -219,12 +219,8 @@ pub fn is_open(text: &str, port: u16, letter: char) -> bool {
         .any(|m| m.letter == letter && is_ours(m, port))
 }
 
-/// The letters to try, best first. A letter that was asked for is the only one, and it must be free.
-fn candidates(
-    sys: &dyn Sys,
-    listing: Option<&str>,
-    asked: Option<char>,
-) -> Result<Vec<char>, String> {
+/// The letter to open at: the one asked for, which must be free, or the first free one (no more drives are probed once it is found).
+fn pick(sys: &dyn Sys, listing: Option<&str>, asked: Option<char>) -> Result<char, String> {
     let mapped = listing.map(parse_net_use).unwrap_or_default();
     let busy = |l: char| -> Option<String> {
         if let Some(m) = mapped.iter().find(|m| m.letter == l) {
@@ -246,19 +242,14 @@ fn candidates(
             Some(why) => Err(format!(
                 "{why}; give another letter, or none to take the first free one"
             )),
-            None => Ok(vec![l]),
+            None => Ok(l),
         };
     }
-    let free: Vec<char> = LETTERS
+    LETTERS
         .iter()
         .copied()
-        .filter(|l| busy(*l).is_none())
-        .collect();
-    if free.is_empty() {
-        Err("every drive letter from E to Z is in use; disconnect one (for example `net use X: /delete`) and try again".into())
-    } else {
-        Ok(free)
-    }
+        .find(|l| busy(*l).is_none())
+        .ok_or_else(|| "every drive letter from E to Z is in use; disconnect one (for example `net use X: /delete`) and try again".into())
 }
 
 // ---- words ----
@@ -320,13 +311,58 @@ fn reason(said: &str) -> String {
     last[..end].to_string()
 }
 
-/// A tool's words with the address and its secret taken out (the tool should have done it; this is the second line of defence).
-fn scrubbed(text: &str, url: &str) -> String {
+/// A tool's words with the addresses in `clean` (and the server's secret) taken out, and any other loopback address it echoes (the tool should
+/// have done it; this is the second line of defence, and the only one for a drive whose address is not known).
+fn scrubbed(text: &str, clean: &[&str]) -> String {
     let mut t = text.to_string();
-    for c in [url, secret_of(url)].into_iter().filter(|c| !c.is_empty()) {
+    for c in clean.iter().filter(|c| !c.is_empty()) {
         t = t.replace(c, "(local address)");
     }
-    t
+    t = hex_runs_out(&t);
+    t.split_inclusive(char::is_whitespace)
+        .map(|w| {
+            let lower = w.to_ascii_lowercase();
+            if lower.contains("127.0.0.1@") || lower.contains("://127.0.0.1") {
+                let tail = &w[w.trim_end().len()..];
+                format!("(local address){tail}")
+            } else {
+                w.to_string()
+            }
+        })
+        .collect()
+}
+
+/// A run of 32 or more hex digits taken out: the shape of the server's secret, for when the address it was in is not known.
+fn hex_runs_out(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        out.push_str(if run.len() >= 32 {
+            "(local address)"
+        } else {
+            run
+        });
+        run.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_hexdigit() {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// The server's secret in a drive's remote (`\\127.0.0.1@50123\<secret>\`).
+fn remote_secret(remote: &str) -> &str {
+    remote
+        .trim_start_matches('\\')
+        .split('\\')
+        .nth(1)
+        .unwrap_or("")
 }
 
 // ---- the calls ----
@@ -357,7 +393,7 @@ pub fn mount_args(letter: char, url: &str) -> Vec<String> {
 /// The letter to open a folder at: the one asked for (it must be free), or the first free one.
 pub fn choose(sys: &dyn Sys, asked: Option<char>) -> Result<char, String> {
     let listing = list(sys);
-    candidates(sys, listing.as_deref(), asked).map(|c| c[0])
+    pick(sys, listing.as_deref(), asked)
 }
 
 /// Open `url` (the loopback server) as the drive `letter`.
@@ -371,11 +407,11 @@ pub fn mount(sys: &dyn Sys, url: &str, letter: char) -> Result<(), String> {
         // a tool that did not finish: Windows is not answering (a hung WebClient, a server that does not reply)
         Err(e) => Err(format!(
             "Windows did not open the folder: {}. Is the WebClient service stuck? Try again; if it does not help, restart it from a PowerShell opened as administrator: Restart-Service WebClient",
-            scrubbed(&e, url)
+            scrubbed(&e, &clean)
         )),
         Ok(d) if d.ok => Ok(()),
         Ok(d) => {
-            let said = scrubbed(&d.said, url);
+            let said = scrubbed(&d.said, &clean);
             Err(match system_error(&said) {
                 // ERROR_BAD_NETPATH, ERROR_BAD_NET_NAME, ERROR_BAD_DEV_TYPE: the client that speaks WebDAV did not answer
                 Some(53 | 66 | 67) => start_words(),
@@ -399,21 +435,45 @@ pub fn mount(sys: &dyn Sys, url: &str, letter: char) -> Result<(), String> {
     }
 }
 
-/// Disconnect `letter` (`force`: even with files open in it, and when the server behind it is gone).
+/// Disconnect `letter` (`force`: even with files open in it, and when the server behind it is gone). What it says is cleaned of the address the
+/// drive is connected to, which holds the server's secret.
 pub fn unmount(sys: &dyn Sys, letter: char, force: bool) -> Result<(), String> {
+    let text = list(sys).unwrap_or_default();
+    let remote = parse_net_use(&text)
+        .into_iter()
+        .find(|m| m.letter == letter)
+        .map(|m| m.remote);
+    disconnect(sys, letter, force, remote.as_deref())
+}
+
+/// `net use <letter> /delete`, its words cleaned of `remote` (the drive's address, when it is known) and of the secret in it.
+fn disconnect(
+    sys: &dyn Sys,
+    letter: char,
+    force: bool,
+    remote: Option<&str>,
+) -> Result<(), String> {
     let mut args = vec!["use".to_string(), format!("{letter}:"), "/delete".into()];
     if force {
         args.push("/y".into());
     }
-    match sys.net(&args, UNMOUNT_WAIT, &[]) {
-        Err(e) => Err(format!("Windows did not disconnect {letter}: ({e})")),
+    let remote = remote.unwrap_or("");
+    let clean = [remote, remote_secret(remote)];
+    match sys.net(&args, UNMOUNT_WAIT, &clean) {
+        Err(e) => Err(format!(
+            "Windows did not disconnect {letter}: ({})",
+            scrubbed(&e, &clean)
+        )),
         Ok(d) if d.ok => Ok(()),
         Ok(d) => match system_error(&d.said) {
             Some(2250) => Ok(()), // ERROR_NOT_CONNECTED: already gone
             Some(2401) => Err(format!(
                 "{letter}: is in use; close what is open in it (a terminal or an Explorer window in that drive counts) and try again"
             )),
-            _ => Err(format!("could not close {letter}: {}", reason(&d.said))),
+            _ => Err(format!(
+                "could not close {letter}: {}",
+                reason(&scrubbed(&d.said, &clean))
+            )),
         },
     }
 }
@@ -423,12 +483,15 @@ pub fn unmount_ours(sys: &dyn Sys, letter: char, port: u16, force: bool) -> Resu
     let Some(text) = list(sys) else {
         return Err("Windows could not say what is connected just now, so nothing was disconnected; try again".into());
     };
-    if !is_open(&text, port, letter) {
+    let ours = parse_net_use(&text)
+        .into_iter()
+        .find(|m| m.letter == letter && is_ours(m, port));
+    let Some(ours) = ours else {
         return Err(format!(
             "{letter}: is not a folder this program opened; it was left alone"
         ));
-    }
-    unmount(sys, letter, force)
+    };
+    disconnect(sys, letter, force, Some(&ours.remote))
 }
 
 #[cfg(test)]
@@ -445,6 +508,8 @@ mod tests {
     struct Fake {
         webclient: WebClient,
         drives: Vec<char>,
+        /// The letters asked about, in order.
+        probes: Mutex<Vec<char>>,
         listing: Mutex<Option<String>>,
         answers: Mutex<VecDeque<Result<Done, String>>>,
         calls: Mutex<Vec<Vec<String>>>,
@@ -462,6 +527,7 @@ mod tests {
         Fake {
             webclient: WebClient::Running,
             drives: vec!['C'],
+            probes: Mutex::new(Vec::new()),
             listing: Mutex::new(Some(String::new())),
             answers: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
@@ -515,6 +581,7 @@ mod tests {
             self.webclient
         }
         fn drive_exists(&self, l: char) -> bool {
+            self.probes.lock().unwrap().push(l);
             self.drives.contains(&l)
         }
     }
@@ -569,6 +636,15 @@ The command completed successfully.\r\n";
         let mut f = fake().listing(LISTING);
         f.drives.push('W');
         assert_eq!(choose(&f, None), Ok('V'));
+        assert_eq!(
+            *f.probes.lock().unwrap(),
+            ['W', 'V'],
+            "only the letters the list did not already say are in use are probed, and no more once one is free"
+        );
+        // the first free letter is the only one probed
+        let f = fake();
+        assert_eq!(choose(&f, None), Ok('Z'));
+        assert_eq!(*f.probes.lock().unwrap(), ['Z']);
         // a list that could not be had is not a reason to refuse: the drives themselves are looked at
         let f = fake();
         *f.listing.lock().unwrap() = None;
@@ -885,6 +961,84 @@ The command completed successfully.\r\n";
             .contains("did not finish within 30 seconds"));
     }
 
+    /// A tool that ignores what it is asked to clean, and says what it is told to.
+    #[derive(Debug)]
+    struct Leaky {
+        listing: Option<String>,
+        said: Result<Done, String>,
+    }
+    impl Sys for Leaky {
+        fn net(&self, a: &[String], _: Duration, _: &[&str]) -> Result<Done, String> {
+            if a == ["use"] {
+                return match &self.listing {
+                    Some(t) => said(true, 0, t),
+                    None => Err("net did not finish within 10 seconds".into()),
+                };
+            }
+            match &self.said {
+                Ok(d) => said(d.ok, d.code.unwrap_or(2), &d.said),
+                Err(e) => Err(e.clone()),
+            }
+        }
+        fn webclient(&self) -> WebClient {
+            WebClient::Running
+        }
+        fn drive_exists(&self, _: char) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_disconnect_that_fails_does_not_say_the_secret() {
+        let remote = format!("\\\\127.0.0.1@50123\\{SECRET}\\");
+        for answer in [
+            said(
+                false,
+                2,
+                &format!("System error 59 has occurred.\r\n\r\nCould not reach {remote} now.\r\n"),
+            ),
+            said(
+                false,
+                2,
+                &format!("System error 59 has occurred.\r\n\r\nCould not reach {SECRET} now.\r\n"),
+            ),
+            Err(format!("net said {remote}")),
+        ] {
+            // by our own mapping, and the plain disconnect used when a folder fails to open
+            let f = Leaky {
+                listing: Some(LISTING.into()),
+                said: answer.clone(),
+            };
+            for e in [
+                unmount_ours(&f, 'Z', 50123, true).unwrap_err(),
+                unmount(&f, 'Z', true).unwrap_err(),
+            ] {
+                assert!(!e.contains(SECRET) && !e.contains("127.0.0.1"), "{e}");
+            }
+            // the list could not be had, so the address is not known: an address in what it says is still taken out
+            let f = Leaky {
+                listing: None,
+                said: answer,
+            };
+            let e = unmount(&f, 'Z', true).unwrap_err();
+            assert!(!e.contains(SECRET) && !e.contains("127.0.0.1"), "{e}");
+        }
+        // the words around it stay
+        let f = Leaky {
+            listing: Some(LISTING.into()),
+            said: said(
+                false,
+                2,
+                &format!("System error 59 has occurred.\r\n\r\nCould not reach {remote} now.\r\n"),
+            ),
+        };
+        let e = unmount_ours(&f, 'Z', 50123, true).unwrap_err();
+        assert!(
+            e.starts_with("could not close Z: ") && e.contains("(local address)"),
+            "{e}"
+        );
+    }
+
     // ---- the real tools, played by scripts (Linux and Mac) ----
 
     #[cfg(unix)]
@@ -928,6 +1082,22 @@ The command completed successfully.\r\n";
             let lines: Vec<&str> = got.lines().collect();
             // the mount, one argument each
             assert_eq!(lines, ["use", "Q:", URL, "/persistent:no"], "{got}");
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        /// A console tool speaks the computer's code page: bytes that are not UTF-8 around the drive's row do not take the row away.
+        #[test]
+        fn a_list_with_bytes_that_are_not_utf_8_still_has_its_drive_rows() {
+            let d = tmp("oem");
+            script(
+                &d,
+                "net",
+                "printf 'Nouvelles connexions \\202t\\202 m\\202moris\\202es.\\n'; printf 'OK           Z:        \\\\\\\\127.0.0.1@50123\\\\0123456789abcdef0123456789abcdef\\\\\\n'; printf 'Commande ex\\202cut\\202e.\\n'",
+            );
+            let t = Tools::from_dir(&d);
+            let text = list(&t).expect("the list is had");
+            assert!(is_open(&text, 50123, 'Z'), "{text}");
+            assert_eq!(open_now(&t, 50123, 'Z'), Some(true));
             let _ = std::fs::remove_dir_all(d);
         }
 

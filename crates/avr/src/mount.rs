@@ -601,6 +601,37 @@ impl Drop for Files {
     }
 }
 
+/// The right to serve a machine's folder, and the files that say so. Fields drop in order: the lock is let go first, so its file can then be removed.
+struct Claim<L> {
+    _lock: L,
+    _files: Files,
+}
+
+/// Become the one process serving this machine's folder: take `hold` (on Windows the lock) FIRST, and only then touch what other processes read (the pid,
+/// the port, the place, the status) or register it for removal. A second process that loses is refused before it has changed or will delete anything
+/// of the first one's.
+fn claim<L>(
+    entry: &store::Entry,
+    hold: impl FnOnce(&store::Entry) -> Result<L, String>,
+) -> Result<Claim<L>, String> {
+    let lock = hold(entry)?;
+    let _ = std::fs::write(pid_file(entry), format!("{}\n", std::process::id()));
+    // gone on every way out
+    let files = Files(vec![
+        pid_file(entry),
+        status_file(entry),
+        port_file(entry),
+        point_file(entry),
+        close_file(entry),
+        lock_file(entry),
+    ]);
+    let _ = std::fs::remove_file(close_file(entry)); // a request from before is not this folder's
+    Ok(Claim {
+        _lock: lock,
+        _files: files,
+    })
+}
+
 fn say_state(entry: &store::Entry, words: &str) {
     eprintln!("{words}");
     let _ = std::fs::write(status_file(entry), format!("{words}\n"));
@@ -940,19 +971,10 @@ pub async fn serve(
 ) -> Result<u8, String> {
     use link_mount::vfs::{Config, Vfs};
     let platform = platform()?;
-    let _ = std::fs::write(pid_file(entry), format!("{}\n", std::process::id()));
-    // gone on every way out
-    let _files = Files(vec![
-        pid_file(entry),
-        status_file(entry),
-        port_file(entry),
-        point_file(entry),
-        close_file(entry),
-        lock_file(entry),
-    ]);
-    let _ = std::fs::remove_file(close_file(entry)); // a request from before is not this folder's
     #[cfg(windows)]
-    let _lock = hold_lock(entry)?; // dropped first: the file can then be removed
+    let _claim = claim(entry, hold_lock)?;
+    #[cfg(not(windows))]
+    let _claim = claim(entry, |_| Ok(()))?;
     let conn = remote::Conn::dial_with(key, to, &entry.dir, |c| {
         c.pool_size = 2;
         c.unavailable_pause = Duration::from_secs(5 * 60);
@@ -1411,6 +1433,58 @@ async fn close(all: &[store::Entry], m: &Mounted, discard: bool) -> Result<u8, S
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    fn claim_entry(name: &str) -> store::Entry {
+        let dir = std::env::temp_dir().join(format!("avr-claim-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        store::Entry {
+            id: format!("id-{name}"),
+            name: name.into(),
+            dir,
+            cfg: Default::default(),
+        }
+    }
+
+    /// A second process that does not get the lock changes nothing of the first one's, and nothing of it is removed when the second one ends.
+    #[test]
+    fn a_process_that_does_not_get_the_lock_leaves_the_first_ones_files_alone() {
+        let e = claim_entry("second");
+        let theirs = [
+            (pid_file(&e), "4242\n"),
+            (port_file(&e), "50123\n"),
+            (point_file(&e), "Z:\n"),
+            (status_file(&e), "connected\n"),
+            (close_file(&e), "asked\n"),
+        ];
+        for (f, text) in &theirs {
+            std::fs::write(f, text).unwrap();
+        }
+        let refused = claim::<()>(&e, |_| Err("mount.lock: in use by another process".into()));
+        assert!(refused.is_err());
+        drop(refused);
+        for (f, text) in &theirs {
+            assert_eq!(
+                &std::fs::read_to_string(f).unwrap(),
+                text,
+                "{}",
+                f.display()
+            );
+        }
+        // the one that gets it writes its pid and, when it ends, takes its files away
+        let got = claim(&e, |_| Ok(())).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(pid_file(&e)).unwrap(),
+            format!("{}\n", std::process::id())
+        );
+        assert!(
+            !close_file(&e).exists(),
+            "a request from before is not this folder's"
+        );
+        drop(got);
+        assert!(!pid_file(&e).exists() && !port_file(&e).exists());
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
 
     #[test]
     fn mountinfo_lists_only_our_mounts_and_decodes_spaces() {
