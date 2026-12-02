@@ -10,16 +10,18 @@ clap = { version = "4.6.7", features = ["derive"] }
 serde_json = "1"
 link-core = { path = "../link-core" }
 link-files = { path = "../link-files" }
-link-mount = { path = "../link-mount" }
 link-remote = { path = "../link-remote" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net", "io-util", "io-std"] }
 ring = "0.17.14"
-libc = "0.2"
 spake2 = "0.4"
 zeroize = "1"
 tokio-tungstenite = "0.26"
 futures-util = "0.3"
 link-host = { path = "../link-host" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+link-mount = { path = "../link-mount" }
 
 [dev-dependencies]
 link-hub = { path = "../link-hub" }

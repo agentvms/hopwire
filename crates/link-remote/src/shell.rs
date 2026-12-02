@@ -6,24 +6,35 @@
 //! `/etc/shells` lists it. It starts as `Command::new(path)` with no arguments: nothing from the computer is
 //! ever parsed by a shell. Output is the raw pty stream; keys go in raw.
 
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
 use std::process::Stdio;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use link_core::msg::{self, MsgReceiver, MsgSender};
-use link_core::{Registry, Stream};
+#[cfg(unix)]
+use link_core::Registry;
+use link_core::Stream;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::exec::Ended;
-use crate::proto::{Msg, PIECE, SHELL};
+use crate::proto::Msg;
+#[cfg(unix)]
+use crate::proto::{PIECE, SHELL};
+#[cfg(unix)]
 use crate::pty::{self, Master};
 
+#[cfg(unix)]
 const FIRST: Duration = Duration::from_secs(10);
 /// After the shell ends, how long to wait for its last output (a background job can keep the pty open).
+#[cfg(unix)]
 const DRAIN: Duration = Duration::from_secs(1);
 
+#[cfg(unix)]
 pub fn serve(registry: &Registry) {
     registry.handle(SHELL, |stream| {
         tokio::spawn(handle(stream));
@@ -31,6 +42,7 @@ pub fn serve(registry: &Registry) {
 }
 
 /// The shells `/etc/shells` lists (comments and blanks skipped). Without the file only `/bin/sh`.
+#[cfg(unix)]
 fn listed_shells() -> Vec<String> {
     match std::fs::read_to_string("/etc/shells") {
         Ok(t) => t
@@ -44,6 +56,7 @@ fn listed_shells() -> Vec<String> {
 }
 
 /// The user's login shell when it is a listed one, else `/bin/sh`.
+#[cfg(unix)]
 fn default_shell(listed: &[String]) -> String {
     let from_env = std::env::var("SHELL").ok();
     let from_passwd = login_shell_from_passwd();
@@ -54,6 +67,7 @@ fn default_shell(listed: &[String]) -> String {
         .unwrap_or_else(|| "/bin/sh".to_string())
 }
 
+#[cfg(unix)]
 fn login_shell_from_passwd() -> Option<String> {
     // SAFETY: getpwuid returns a pointer into static storage, read at once and copied.
     unsafe {
@@ -69,6 +83,7 @@ fn login_shell_from_passwd() -> Option<String> {
 }
 
 /// Decide which shell to start, or say why not. Pure, so it is tested without a pty.
+#[cfg(unix)]
 pub fn choose_shell(asked: &str, listed: &[String]) -> Result<String, String> {
     if asked.is_empty() {
         return Ok(default_shell(listed));
@@ -82,6 +97,7 @@ pub fn choose_shell(asked: &str, listed: &[String]) -> Result<String, String> {
     }
 }
 
+#[cfg(unix)]
 fn clean_term(t: &str) -> String {
     let ok = !t.is_empty()
         && t.len() <= 64
@@ -98,6 +114,7 @@ async fn send(tx: &MsgSender, m: &Msg) -> link_core::Result<()> {
     tx.send(&m.encode()).await
 }
 
+#[cfg(unix)]
 async fn handle(stream: Stream) {
     let (tx, mut rx) = msg::split(stream);
     let tx = Arc::new(tx);
@@ -325,7 +342,7 @@ async fn pump(rx: &mut MsgReceiver, out: &mut (impl AsyncWrite + Unpin)) -> Ende
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

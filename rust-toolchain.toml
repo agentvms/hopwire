@@ -1,8 +1,9 @@
 # The one Rust toolchain for this repo: a person's checkout, the checks and GitHub all read it, so rustfmt and clippy report
-# the same findings everywhere. Bump the version here, in its own change, and fix what the new clippy reports. Targets are the five the
-# release builds (scripts/release-bins): Linux x86_64, Linux aarch64, Linux armv7 (a 32-bit Raspberry Pi), macOS Intel, macOS Apple silicon.
+# the same findings everywhere. Bump the version here, in its own change, and fix what the new clippy reports. Targets are the six
+# the release builds (scripts/release-bins): Linux x86_64, Linux aarch64, Linux armv7 (a 32-bit Raspberry Pi), macOS Intel, macOS Apple silicon,
+# and Windows x86_64 (built, not packed).
 [toolchain]
 channel = "1.100.0"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
-targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf", "x86_64-apple-darwin", "aarch64-apple-darwin"]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf", "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-gnu"]

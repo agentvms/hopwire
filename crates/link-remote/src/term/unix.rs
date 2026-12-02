@@ -6,6 +6,12 @@ use std::io;
 use std::os::fd::RawFd;
 use std::sync::Mutex;
 
+/// A terminal: a file descriptor number on Unix.
+pub type Fd = RawFd;
+/// The person's keyboard and screen.
+pub const STDIN: Fd = 0;
+pub const STDOUT: Fd = 1;
+
 /// The settings to restore, kept where a panic hook or a signal path can reach them too.
 static SAVED: Mutex<Option<(RawFd, libc::termios)>> = Mutex::new(None);
 
@@ -131,6 +137,26 @@ impl Drop for InterruptReads {
             libc::sigaction(libc::SIGINT, &self.old, std::ptr::null_mut());
         }
     }
+}
+
+/// A program started by the system's service manager on Windows is given a console window; Unix has nothing to give up.
+pub fn detach_console() {}
+
+/// `(rows, columns)` of the terminal on `fd`, if it is one.
+pub fn window_size(fd: Fd) -> Option<(u16, u16)> {
+    crate::pty::get_size(fd)
+}
+
+/// Is a byte (or the end of the input) there to read within `ms` milliseconds?
+pub fn wait_readable(fd: Fd, ms: u64) -> bool {
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll on one valid pollfd for a bounded time.
+    let n = unsafe { libc::poll(&mut p, 1, i32::try_from(ms).unwrap_or(i32::MAX)) };
+    n != 0 // an error or a hangup is "something to read": the read says what
 }
 
 pub fn is_tty(fd: RawFd) -> bool {

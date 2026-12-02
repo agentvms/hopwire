@@ -1,7 +1,9 @@
 # What each release target builds and packs: one line per target, then <crate>:<binary> for each program.
 # link-hub is a server program, so it is packed for the Linux targets only.
+# The Windows target is built (so the checks cover it) and not packed: no Windows file is published yet (`docs/windows.md`).
 x86_64-unknown-linux-musl hopwire:hopwire link-hub:link-hub link-stun:link-stun
 aarch64-unknown-linux-musl hopwire:hopwire link-hub:link-hub link-stun:link-stun
 armv7-unknown-linux-musleabihf hopwire:hopwire link-hub:link-hub
 x86_64-apple-darwin hopwire:hopwire
 aarch64-apple-darwin hopwire:hopwire
+x86_64-pc-windows-gnu hopwire:hopwire:build

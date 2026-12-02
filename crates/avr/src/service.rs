@@ -58,7 +58,7 @@ pub struct ServiceDef {
 }
 
 impl ServiceDef {
-    fn args(&self) -> Vec<String> {
+    pub(crate) fn args(&self) -> Vec<String> {
         let mut a = vec![self.exe.display().to_string()];
         if let Some(d) = &self.config_dir {
             a.push("--config-dir".into());
@@ -209,6 +209,13 @@ fn run_cmd(prog: &str, args: &[&str]) -> Result<(bool, String), String> {
             None => std::thread::sleep(Duration::from_millis(50)),
         }
     }
+}
+
+/// Like `run_cmd` for a program given as a path (Windows: the one in the system folder).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn run_program(prog: &Path, args: &[String]) -> Result<(bool, String), String> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_cmd(&prog.display().to_string(), &args)
 }
 
 fn write_if_changed(path: &Path, text: &str) -> Result<(), String> {
@@ -432,10 +439,22 @@ impl ServiceManager for Launchd {
 
 /// The manager for this computer's operating system.
 pub fn native(home: &Path) -> Box<dyn ServiceManager> {
-    if std::env::consts::OS == "macos" {
-        Box::new(Launchd::new(home))
-    } else {
-        Box::new(Systemd::new(home))
+    #[cfg(windows)]
+    {
+        let config = crate::platform::config_dir(&crate::platform::System, words())
+            .unwrap_or_else(|_| home.join("AppData").join("Roaming").join(words().cache_dir));
+        Box::new(crate::winservice::TaskScheduler::new(
+            crate::winservice::RealHost,
+            crate::winservice::dir_under(&config),
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        if std::env::consts::OS == "macos" {
+            Box::new(Launchd::new(home))
+        } else {
+            Box::new(Systemd::new(home))
+        }
     }
 }
 

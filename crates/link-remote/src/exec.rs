@@ -6,27 +6,36 @@
 //! no shell reads the text, so quotes, `;` and `$()` stay literal. Standard output and error travel as
 //! separate message kinds; the exit code is the program's own (128 + N for a signal).
 
+#[cfg(unix)]
 use std::process::Stdio;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use link_core::msg::{self, MsgReceiver, MsgSender};
-use link_core::{Registry, Stream};
+#[cfg(unix)]
+use link_core::Registry;
+use link_core::Stream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::proto::{Msg, EXEC, PIECE};
+#[cfg(unix)]
+use crate::proto::EXEC;
+use crate::proto::{Msg, PIECE};
 
 /// How long the machine waits for the first message of a new stream.
+#[cfg(unix)]
 const FIRST: Duration = Duration::from_secs(10);
 
 /// Register the `exec` channel. Handlers run only for sessions that passed the device check.
+#[cfg(unix)]
 pub fn serve(registry: &Registry) {
     registry.handle(EXEC, |stream| {
         tokio::spawn(handle(stream));
     });
 }
 
+#[cfg(unix)]
 async fn handle(stream: Stream) {
     let (tx, mut rx) = msg::split(stream);
     let tx = Arc::new(tx);
@@ -201,6 +210,7 @@ async fn handle(stream: Stream) {
 }
 
 /// The one reply when the machine is stopping or restarting: exit 255, like a lost link.
+#[cfg(unix)]
 pub(crate) fn stopped() -> Msg {
     Msg::Failed {
         code: 255,

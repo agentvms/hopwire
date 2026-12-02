@@ -48,10 +48,10 @@ impl Facts {
     }
 
     /// The real stream `fd` and the real environment.
-    pub fn detect(fd: std::os::fd::RawFd) -> Facts {
+    pub fn detect(fd: link_remote::term::Fd) -> Facts {
         let tty = link_remote::term::is_tty(fd);
         let cols = tty
-            .then(|| link_remote::pty::get_size(fd).map(|(_, c)| usize::from(c)))
+            .then(|| link_remote::term::window_size(fd).map(|(_, c)| usize::from(c)))
             .flatten()
             .or_else(|| std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()));
         Facts::from_vars(tty, |k| std::env::var(k).ok(), cols)

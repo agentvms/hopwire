@@ -8,11 +8,17 @@ publish.workspace = true
 [dependencies]
 link-core = { path = "../link-core" }
 link-files = { path = "../link-files" }
-libc = "0.2"
 rand = "0.10.3"
 serde_json = "1.0.154"
 sha2 = "0.10.9"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "io-util", "process", "signal", "net"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Console modes for the shell (raw keys, terminal sequences); bindings only, no native library.
+windows-sys = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }
 
 [dev-dependencies]
 link-core = { path = "../link-core", features = ["testkit"] }

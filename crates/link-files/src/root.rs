@@ -321,9 +321,93 @@ pub fn clean(rel: &str) -> Result<String, Code> {
     Ok(parts.join("/"))
 }
 
+/// The first part of a cleaned relative path (`a/b/c`) that Windows cannot hold or reads as something else: a character it forbids (`: < > " | ? *`,
+/// control characters; `:` would also name a hidden data stream of a file), a name ending in a dot or a space, or a device name
+/// (`CON`, `NUL`, `COM1` ..., with or without an extension). Only Windows applies it; the answer is the same everywhere so it is tested everywhere.
+pub fn windows_unsafe_component(rel: &str) -> Option<&str> {
+    rel.split('/').find(|part| windows_unsafe_name(part))
+}
+
+fn windows_unsafe_name(name: &str) -> bool {
+    if name.is_empty()
+        || name
+            .chars()
+            .any(|c| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\'))
+        || name.ends_with('.')
+        || name.ends_with(' ')
+    {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let up = stem.to_uppercase();
+    if matches!(
+        up.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let mut chars = up.chars();
+    let (a, b, c, d) = (chars.next(), chars.next(), chars.next(), chars.next());
+    chars.next().is_none()
+        && matches!(
+            (a, b, c),
+            (Some('C'), Some('O'), Some('M')) | (Some('L'), Some('P'), Some('T'))
+        )
+        && matches!(d, Some('1'..='9' | '¹' | '²' | '³'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_refuses_what_it_cannot_hold_and_only_that() {
+        for bad in [
+            "a:b",
+            "a:stream",
+            "C:",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
+            "a\\b",
+            "x\u{1}y",
+            "trailing.",
+            "trailing ",
+            "CON",
+            "con",
+            "NUL.txt",
+            "Aux.tar.gz",
+            "COM1",
+            "lpt9.txt",
+            "COM¹",
+            "CONIN$",
+            "con .txt",
+        ] {
+            assert_eq!(windows_unsafe_component(bad), Some(bad), "{bad:?}");
+        }
+        assert_eq!(windows_unsafe_component("ok/dir/a:b/c"), Some("a:b"));
+        assert_eq!(windows_unsafe_component("ok/NUL/c"), Some("NUL"));
+        for good in [
+            "notes.txt",
+            "dir/sub/file.rs",
+            ".gitignore",
+            "a b",
+            "COM10",
+            "COM0",
+            "CONSOLE",
+            "LPT",
+            "CON-1",
+            "console.log",
+            "über/ñ.txt",
+            "a.b.c",
+            "x..y",
+        ] {
+            assert_eq!(windows_unsafe_component(good), None, "{good:?}");
+        }
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("link-root-{name}-{}", std::process::id()));
