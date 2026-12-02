@@ -853,8 +853,9 @@ impl Stops {
 /// Ctrl-C, and the file `avr unmount` makes (Windows has no signal to send to a process with no console).
 #[cfg(windows)]
 struct Stops {
-    ctrl_c: tokio::signal::windows::CtrlC,
-    ctrl_break: tokio::signal::windows::CtrlBreak,
+    // a process with no console may not get these two; the file is the way that always works
+    ctrl_c: Option<tokio::signal::windows::CtrlC>,
+    ctrl_break: Option<tokio::signal::windows::CtrlBreak>,
     tick: tokio::time::Interval,
     close: PathBuf,
 }
@@ -863,8 +864,8 @@ struct Stops {
 impl Stops {
     fn new(entry: &store::Entry) -> Result<Stops, String> {
         Ok(Stops {
-            ctrl_c: tokio::signal::windows::ctrl_c().map_err(|e| e.to_string())?,
-            ctrl_break: tokio::signal::windows::ctrl_break().map_err(|e| e.to_string())?,
+            ctrl_c: tokio::signal::windows::ctrl_c().ok(),
+            ctrl_break: tokio::signal::windows::ctrl_break().ok(),
             tick: tokio::time::interval(Duration::from_millis(250)),
             close: close_file(entry),
         })
@@ -873,8 +874,8 @@ impl Stops {
     async fn next(&mut self) -> Stop {
         loop {
             tokio::select! {
-                _ = self.ctrl_c.recv() => return Stop::Close,
-                _ = self.ctrl_break.recv() => return Stop::Close,
+                _ = ctrl_c_or_wait(&mut self.ctrl_c) => return Stop::Close,
+                _ = ctrl_break_or_wait(&mut self.ctrl_break) => return Stop::Close,
                 _ = self.tick.tick() => {
                     // taking the file away is how the request is seen once
                     if std::fs::remove_file(&self.close).is_ok() {
@@ -883,6 +884,28 @@ impl Stops {
                 }
             }
         }
+    }
+}
+
+/// Wait for Ctrl-C, or for ever when this process could not ask for it.
+#[cfg(windows)]
+async fn ctrl_c_or_wait(h: &mut Option<tokio::signal::windows::CtrlC>) {
+    match h {
+        Some(h) => {
+            h.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Wait for Ctrl-Break, or for ever when this process could not ask for it.
+#[cfg(windows)]
+async fn ctrl_break_or_wait(h: &mut Option<tokio::signal::windows::CtrlBreak>) {
+    match h {
+        Some(h) => {
+            h.recv().await;
+        }
+        None => std::future::pending::<()>().await,
     }
 }
 

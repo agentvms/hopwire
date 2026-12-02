@@ -292,7 +292,7 @@ pub fn limits_words() -> Vec<String> {
         "Windows opens this folder through its built-in WebDAV client, which has limits:".into(),
         "  - The WebClient service must be running. If a folder does not open, start it from a PowerShell opened as administrator: Start-Service WebClient".into(),
         format!(
-            "  - Windows refuses files over 50 MB by default (a copy fails with \"file size exceeds the limit\"). Move big files with {bin} cp; an administrator can raise the limit (FileSizeLimitInBytes of the WebClient service).",
+            "  - Windows refuses files over 50 MB by default (a copy fails with \"The file size exceeds the limit allowed and cannot be saved\"). Move big files with {bin} cp; an administrator can raise the limit (FileSizeLimitInBytes of the WebClient service).",
             bin = bin()
         ),
         "  - A big folder is slow: Windows asks for every listing and fetches a file whole when it opens it.".into(),
@@ -300,15 +300,13 @@ pub fn limits_words() -> Vec<String> {
     ]
 }
 
-/// The first of the numbers after the words `System error` in what `net` said (the number is the same in every language).
+/// The number in the first line of what `net` said when it failed (`System error 67 has occurred.`: the number is the same in every language, the words are not).
 fn system_error(said: &str) -> Option<u32> {
-    said.lines().find_map(|l| {
-        let l = l.trim();
-        l.to_ascii_lowercase()
-            .starts_with("system error")
-            .then(|| l.split_whitespace().find_map(|w| w.parse::<u32>().ok()))
-            .flatten()
-    })
+    said.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?
+        .split_whitespace()
+        .find_map(|w| w.trim_end_matches('.').parse::<u32>().ok())
 }
 
 /// The reason in what `net` said: its last line (the first says only that an error happened), cut short.
@@ -691,6 +689,20 @@ The command completed successfully.\r\n";
         let f = fake().answer(said(false, 2, other));
         let e = mount(&f, URL, 'Z').unwrap_err();
         assert_eq!(e, "Windows could not open the folder: Something else.");
+    }
+
+    #[test]
+    fn the_error_number_is_read_in_any_language() {
+        assert_eq!(
+            system_error(
+                "System error 67 has occurred.\r\n\r\nThe network name cannot be found.\r\n"
+            ),
+            Some(67)
+        );
+        assert_eq!(system_error("\r\nSystemfehler 85 aufgetreten.\r\n\r\nDer lokale Gerätename wird bereits verwendet.\r\n"), Some(85));
+        assert_eq!(system_error("Erreur système 2401."), Some(2401));
+        assert_eq!(system_error("The command completed successfully."), None);
+        assert_eq!(system_error(""), None);
     }
 
     #[test]
