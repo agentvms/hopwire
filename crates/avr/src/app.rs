@@ -83,12 +83,12 @@ enum Cmd {
     },
     /// Open a shell on the machine: raw keys, window resizes, Ctrl-C and arrows work. `{bin}` alone does the same.
     #[command(
-        after_help = "Examples:\n  {bin} shell\n  {bin} shell --shell /bin/bash   (must be listed in the machine's /etc/shells)\n\nSeveral shells at once are fine; each is its own connection. Exits with the shell's exit code,\nor 255 if the connection was lost or the machine went away."
+        after_help = "Examples:\n  {bin} shell\n  {bin} shell --shell /bin/bash   (must be listed in the machine's /etc/shells)\n  {bin} shell --shell cmd   (a Windows computer: powershell or cmd)\n\nSeveral shells at once are fine; each is its own connection. Exits with the shell's exit code,\nor 255 if the connection was lost or the machine went away."
     )]
     Shell {
         /// Which machine, when this computer has several.
         machine: Option<String>,
-        /// A shell on the machine to start instead of your login shell; it must be listed in the machine's /etc/shells.
+        /// A shell on the machine to start instead of your login shell; it must be listed in the machine's /etc/shells (on a Windows computer: powershell, cmd, or the full path of a shell program).
         #[arg(long)]
         shell: Option<String>,
     },

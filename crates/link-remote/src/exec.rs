@@ -6,36 +6,36 @@
 //! no shell reads the text, so quotes, `;` and `$()` stay literal. Standard output and error travel as
 //! separate message kinds; the exit code is the program's own (128 + N for a signal).
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::process::Stdio;
 use std::sync::Arc;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::Duration;
 
 use link_core::msg::{self, MsgReceiver, MsgSender};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use link_core::Registry;
 use link_core::Stream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::proto::EXEC;
 use crate::proto::{Msg, PIECE};
 
 /// How long the machine waits for the first message of a new stream.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const FIRST: Duration = Duration::from_secs(10);
 
 /// Register the `exec` channel. Handlers run only for sessions that passed the device check.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn serve(registry: &Registry) {
     registry.handle(EXEC, |stream| {
         tokio::spawn(handle(stream));
     });
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn handle(stream: Stream) {
     let (tx, mut rx) = msg::split(stream);
     let tx = Arc::new(tx);
@@ -57,13 +57,27 @@ async fn handle(stream: Stream) {
         return;
     }
     let mut cmd = tokio::process::Command::new(&argv[0]);
-    cmd.args(&argv[1..])
-        .stdin(Stdio::piped())
+    #[cfg(unix)]
+    cmd.args(&argv[1..]);
+    #[cfg(windows)]
+    if let Err(why) = windows_args(&mut cmd, &argv) {
+        let _ = send(
+            &tx,
+            &Msg::Failed {
+                code: 126,
+                text: format!("{}: {why}", argv[0]),
+            },
+        )
+        .await;
+        return;
+    }
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .process_group(0);
-    if let Some(home) = std::env::var_os("HOME") {
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
         if std::path::Path::new(&home).is_dir() {
             cmd.current_dir(home);
         }
@@ -87,13 +101,33 @@ async fn handle(stream: Stream) {
             return;
         }
     };
+    #[cfg(unix)]
     let pid = child.id().unwrap_or(0) as i32;
+    #[cfg(unix)]
     let kill = move || {
         if pid > 0 {
             // SAFETY: plain signal to the process group we made for this child.
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
             }
+        }
+    };
+    // Windows: everything the command starts is in a job, ended with it; and the wait below also wakes for `killed` and ends the command
+    // through its own handle, so a command that never joined the job still cannot outlive a closed stream.
+    #[cfg(windows)]
+    let job = Arc::new(crate::winproc::Job::new());
+    #[cfg(windows)]
+    if let Some(h) = child.raw_handle() {
+        job.assign(h);
+    }
+    #[cfg(windows)]
+    let killed = Arc::new(tokio::sync::Notify::new());
+    #[cfg(windows)]
+    let kill = {
+        let (job, killed) = (job.clone(), killed.clone());
+        move || {
+            job.kill();
+            killed.notify_one();
         }
     };
     let _ = send(&tx, &Msg::Started).await;
@@ -183,7 +217,16 @@ async fn handle(stream: Stream) {
         }
     });
 
+    #[cfg(unix)]
     let status = child.wait().await;
+    #[cfg(windows)]
+    let status = tokio::select! {
+        s = child.wait() => s,
+        _ = killed.notified() => {
+            let _ = child.start_kill();
+            child.wait().await
+        }
+    };
     let delivered = pump_out.await.unwrap_or(false) & pump_err.await.unwrap_or(false);
     feeder.abort();
     writer.abort();
@@ -191,12 +234,16 @@ async fn handle(stream: Stream) {
         return;
     }
     let code = match status {
+        #[cfg(unix)]
         Ok(st) => {
             use std::os::unix::process::ExitStatusExt;
             st.code()
                 .or_else(|| st.signal().map(|s| 128 + s))
                 .unwrap_or(255)
         }
+        // Windows gives a 32-bit code (`0xC000013A` after Ctrl-C); it travels as the same 32 bits
+        #[cfg(windows)]
+        Ok(st) => st.code().unwrap_or(255),
         Err(_) => 255,
     };
     // A program a service stop killed ends with 128 + the signal; if the machine is stopping, say that instead.
@@ -210,12 +257,26 @@ async fn handle(stream: Stream) {
 }
 
 /// The one reply when the machine is stopping or restarting: exit 255, like a lost link.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn stopped() -> Msg {
     Msg::Failed {
         code: 255,
         text: crate::stopping::LINE.into(),
     }
+}
+
+/// Windows: the arguments as one line written by `wincmdline` and handed over as they are (`std` writes `"program"` and a space in front),
+/// the program never found through a shell, a batch file refused, no console window opened for it.
+#[cfg(windows)]
+fn windows_args(cmd: &mut tokio::process::Command, argv: &[String]) -> Result<(), String> {
+    use crate::wincmdline;
+    wincmdline::command_line(argv).map_err(|e| e.to_string())?;
+    if argv.len() > 1 {
+        cmd.raw_arg(wincmdline::args_line(&argv[1..]).map_err(|e| e.to_string())?);
+    }
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    Ok(())
 }
 
 async fn send(tx: &MsgSender, m: &Msg) -> link_core::Result<()> {

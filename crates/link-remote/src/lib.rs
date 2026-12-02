@@ -9,6 +9,9 @@
 //! never builds shell text from it.
 
 pub mod connect;
+pub mod conpty;
+#[cfg(windows)]
+mod conpty_win;
 pub mod console;
 pub mod cp;
 pub mod desktop;
@@ -22,6 +25,9 @@ pub mod pty;
 pub mod shell;
 pub mod stopping;
 pub mod term;
+pub mod wincmdline;
+#[cfg(windows)]
+mod winproc;
 
 pub use desktop::DESKTOP;
 pub use forward::{FWD, RFWD};
@@ -32,15 +38,12 @@ pub fn serve_all(registry: &link_core::Registry) {
     serve_all_with(registry, desktop::DesktopConfig::default());
 }
 
-/// Like `serve_all`, with the machine's own facts about its desktop. Shell, run and copy are served on Unix only (Windows is not yet
-/// a far end for them; a stream asking for one is refused like any channel nobody registered).
+/// Like `serve_all`, with the machine's own facts about its desktop. Shell, run and copy are served on Unix (a pty, an argument vector) and on
+/// Windows (a pseudo console, a command line written by `wincmdline`); the same channels, the same messages.
 pub fn serve_all_with(registry: &link_core::Registry, desktop: desktop::DesktopConfig) {
     desktop::serve(registry, desktop);
-    #[cfg(unix)]
     exec::serve(registry);
     forward::serve(registry);
-    #[cfg(unix)]
     shell::serve(registry);
-    #[cfg(unix)]
     cp::serve(registry);
 }

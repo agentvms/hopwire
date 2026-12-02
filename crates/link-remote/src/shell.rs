@@ -41,6 +41,12 @@ pub fn serve(registry: &Registry) {
     });
 }
 
+/// On Windows the shell runs on a pseudo console (`conpty`): PowerShell, `cmd`, or the full path of a program.
+#[cfg(windows)]
+pub fn serve(registry: &link_core::Registry) {
+    crate::conpty::serve(registry);
+}
+
 /// The shells `/etc/shells` lists (comments and blanks skipped). Without the file only `/bin/sh`.
 #[cfg(unix)]
 fn listed_shells() -> Vec<String> {

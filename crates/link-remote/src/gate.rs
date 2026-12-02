@@ -14,9 +14,7 @@ use link_core::registry::Handler;
 use link_core::{PublicKey, Registry, Stream};
 
 use crate::forward;
-#[cfg(unix)]
 use crate::proto::{CP, EXEC, SHELL};
-#[cfg(unix)]
 use crate::{cp, exec, shell};
 
 /// What a peer may be given.
@@ -31,23 +29,17 @@ pub enum Thing {
 /// May this peer (by its authenticated key) have this thing now? Called at every stream open and every tick.
 pub type Permit = Arc<dyn Fn(&PublicKey, Thing) -> bool + Send + Sync>;
 
-/// Register `exec`, `shell`, `cp`, `fwd` and `rfwd` on `registry`, each behind `permit` (on Windows only `fwd` and `rfwd`: it is not yet a far end for
-/// shell, run and copy).
+/// Register `exec`, `shell`, `cp`, `fwd` and `rfwd` on `registry`, each behind `permit`. The same on every system: on Windows the shell is a pseudo console,
+/// run starts the program by a command line written for it, and copy takes Windows paths; the gate around them is the same.
 pub fn serve_gated(registry: &Registry, permit: Permit, tick: Duration) {
     let inner = Registry::new();
-    #[cfg(unix)]
-    {
-        exec::serve(&inner);
-        shell::serve(&inner);
-        cp::serve(&inner);
-    }
+    exec::serve(&inner);
+    shell::serve(&inner);
+    cp::serve(&inner);
     forward::serve(&inner);
     let channels = [
-        #[cfg(unix)]
         (EXEC, Thing::Shell),
-        #[cfg(unix)]
         (SHELL, Thing::Shell),
-        #[cfg(unix)]
         (CP, Thing::Shell),
         (forward::FWD, Thing::Ports),
         (forward::RFWD, Thing::Ports),

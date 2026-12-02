@@ -30,10 +30,27 @@ fn hidden_for(root: &Path, state_dir: &Path, extra: &[String]) -> Vec<String> {
         .unwrap_or_else(|_| state_dir.to_path_buf());
     if let Some(rel) = state.strip_prefix(root).ok().and_then(Path::to_str) {
         if !rel.is_empty() {
-            hidden.push(format!("/{rel}"));
+            hidden.push(anchored(rel, cfg!(windows)));
         }
     }
     hidden
+}
+
+/// A path below the folder as one line of ignore syntax anchored at the folder: `/a/b`. Windows separators are `/` here (a backslash would
+/// be an escape), and the characters ignore syntax gives a meaning (`* ? [ ]`) are escaped so the line names exactly that path.
+fn anchored(rel: &str, windows: bool) -> String {
+    let mut out = String::from("/");
+    for c in rel.chars() {
+        match c {
+            '\\' if windows => out.push('/'),
+            '\\' | '*' | '?' | '[' | ']' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// The folder as a [`Root`] with everything this host hides already hidden: what `serve` answers from.
@@ -61,6 +78,33 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hidden_folder_is_named_in_ignore_syntax_whatever_the_separator() {
+        assert_eq!(
+            anchored(".config/link-host-state", false),
+            "/.config/link-host-state"
+        );
+        assert_eq!(
+            anchored(r"AppData\Roaming\hopwire", true),
+            "/AppData/Roaming/hopwire"
+        );
+        // on Unix a backslash is a letter of the name, and ignore syntax needs it escaped like any other
+        assert_eq!(anchored(r"a\b", false), r"/a\\b");
+        assert_eq!(anchored("we[ir]d*?", false), r"/we\[ir\]d\*\?");
+        // and the line really hides that folder (and not its lookalikes), in the NTFS rules too
+        let dir = std::env::temp_dir().join(format!("link-anchored-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("AppData/Roaming/hopwire")).unwrap();
+        std::fs::create_dir_all(dir.join("AppData/Roaming/other")).unwrap();
+        let root =
+            Root::open_for(&dir, vec![anchored(r"AppData\Roaming\hopwire", true)], true).unwrap();
+        assert!(root
+            .resolve("AppData/Roaming/hopwire/device.key", false)
+            .is_err());
+        assert!(root.resolve("appdata/roaming/HOPWIRE", false).is_err());
+        assert!(root.resolve("AppData/Roaming/other/x", false).is_ok());
+    }
 
     #[test]
     fn the_machine_key_folder_is_hidden_when_it_lies_inside_the_served_folder() {

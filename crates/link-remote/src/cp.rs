@@ -14,13 +14,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::Duration;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use link_core::msg::MsgReceiver;
 use link_core::msg::{self, MsgSender};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use link_core::Registry;
 use link_core::Stream;
 use link_files::root::clean;
@@ -29,11 +29,11 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::fsmode;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::proto::CP;
 use crate::proto::{Msg, PIECE};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const FIRST: Duration = Duration::from_secs(10);
 
 /// Test hook: flip one bit in the first data piece of every file sent (in this process).
@@ -297,7 +297,7 @@ enum Place {
     /// The computer's side: every name goes through `Root::resolve` under the destination folder.
     Guarded(Root),
     /// The machine's side, for what the person's own computer sends to their own machine.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Plain(PathBuf),
 }
 
@@ -386,7 +386,7 @@ impl Receiver {
                     Ok(None)
                 }
             },
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Place::Plain(base) => Ok(Some(base.join(cleaned))),
         }
     }
@@ -596,7 +596,7 @@ fn plan_dest(
 
 // ---------------------------------------------------------------------------------------------- machine side
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn serve(registry: &Registry) {
     registry.handle(CP, |stream| {
         tokio::spawn(handle(stream));
@@ -617,7 +617,71 @@ fn machine_path(p: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(home).join(if p.is_empty() { "." } else { p }))
 }
 
-#[cfg(unix)]
+/// A path on a Windows far end: `C:\Users\Ann\f.txt` or `C:/Users/Ann/f.txt` as given, otherwise under the user's profile folder.
+#[cfg(windows)]
+fn machine_path(p: &str) -> Result<PathBuf, String> {
+    let home = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|h| h.is_dir())
+        .ok_or("this computer has no user folder set")?;
+    windows_path(p, &home)
+}
+
+/// Read a path the other side typed for a Windows computer. Pure, so it is tested everywhere.
+///
+/// Accepted: `X:\...` or `X:/...` (a drive, then the path), and a relative path (under `home`; `..` may climb, as it may in a shell the same
+/// peer was allowed to open). Refused, each with a plain reason: a share (`\\server\share`), a device path (`\\?\`, `\\.\`), a rooted path with no drive
+/// (`\x`, `/x`), a drive-relative one (`C:x`, a bare `C:`), a NUL, and any part Windows would read as something else: a device name (`NUL`,
+/// `COM1.txt`), a data stream (`f:s`), a trailing dot or space. The result is written with backslashes.
+pub fn windows_path(p: &str, home: &Path) -> Result<PathBuf, String> {
+    if p.contains('\0') {
+        return Err("bad path".into());
+    }
+    let b = p.as_bytes();
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    if b.len() >= 2 && sep(b[0]) && sep(b[1]) {
+        return Err(format!("{p}: shares and device paths (\\\\...) are not used; give a drive path such as C:\\Users\\you\\file"));
+    }
+    let (mut out, rest) = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        if b.len() == 2 || !sep(b[2]) {
+            return Err(format!(
+                "{p}: give the whole path after the drive, such as {}:\\folder",
+                p.chars().next().unwrap_or('C')
+            ));
+        }
+        (format!("{}:\\", p[..1].to_ascii_uppercase()), &p[3..])
+    } else if !b.is_empty() && sep(b[0]) {
+        return Err(format!("{p}: a path on this computer starts with a drive (C:\\...) or is relative to the user's folder"));
+    } else {
+        (String::new(), p)
+    };
+    let mut parts = Vec::new();
+    for part in rest.split(['\\', '/']) {
+        match part {
+            "" | "." => {}
+            ".." => parts.push(part),
+            part => {
+                if let Some(why) = link_files::ntfs::name_problem(part) {
+                    return Err(format!(
+                        "{p}: the name {part:?} cannot be used on Windows ({why})"
+                    ));
+                }
+                parts.push(part);
+            }
+        }
+    }
+    if out.is_empty() {
+        out = home
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_string();
+        out.push('\\');
+    }
+    out.push_str(&parts.join("\\"));
+    Ok(PathBuf::from(out))
+}
+
+#[cfg(any(unix, windows))]
 async fn handle(stream: Stream) {
     let (tx, mut rx) = msg::split(stream);
     let Ok(Some(first)) = tokio::time::timeout(FIRST, rx.recv()).await else {
@@ -630,12 +694,12 @@ async fn handle(stream: Stream) {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn machine_receive(tx: MsgSender, mut rx: MsgReceiver, dest: String, tops: u32) {
     let fail = |t: String| async {
         let _ = send(&tx, &Msg::Failed { code: 1, text: t }).await;
     };
-    let hint = dest.ends_with('/');
+    let hint = names_a_folder(&dest, cfg!(windows));
     let dest_path = match machine_path(&dest) {
         Ok(p) => p,
         Err(e) => return fail(e).await,
@@ -677,7 +741,7 @@ async fn machine_receive(tx: MsgSender, mut rx: MsgReceiver, dest: String, tops:
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn machine_send(tx: MsgSender, paths: Vec<String>, recursive: bool) {
     let fail = |t: String| async {
         let _ = send(&tx, &Msg::Failed { code: 1, text: t }).await;
@@ -768,11 +832,14 @@ pub async fn upload(
     loop {
         match rx.recv().await.and_then(|r| Msg::decode(&r)) {
             Some(Msg::CpOk { files, bytes }) => {
+                // A far end that cannot hold some names (a Windows computer) skips them and says only how many it wrote.
+                let sent = items.iter().filter(|i| !i.dir).count() as u64;
+                skipped.extend(fewer_than_sent(files, sent));
                 return Ok(Summary {
                     files,
                     bytes,
                     skipped,
-                })
+                });
             }
             Some(Msg::Failed { text, .. }) => return Err(CpError::Failed(text)),
             Some(_) => {}
@@ -784,6 +851,16 @@ pub async fn upload(
             }
         }
     }
+}
+
+/// What to tell the person when the far end wrote fewer files than were sent.
+fn fewer_than_sent(wrote: u64, sent: u64) -> Option<String> {
+    (wrote < sent).then(|| {
+        format!(
+            "{} of the {sent} files (the far end wrote {wrote}; it does not take names its system cannot hold, on Windows reserved device names, ':', a trailing dot or space, and does not say which)",
+            sent - wrote
+        )
+    })
 }
 
 /// Copy `paths` on the machine to local `dest`.
@@ -898,5 +975,66 @@ mod tests {
         assert!(r.resolve_for("dir/ok.txt", true).unwrap().is_some());
         assert!(r.resolve_for("dir/a:b", false).unwrap().is_some());
         assert!(r.resolve_for("NUL.txt", false).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_far_end_that_wrote_fewer_files_than_were_sent_is_reported() {
+        assert_eq!(fewer_than_sent(4, 4), None);
+        assert_eq!(fewer_than_sent(0, 0), None);
+        let t = fewer_than_sent(2, 4).unwrap();
+        assert!(t.starts_with("2 of the 4 files"), "{t}");
+    }
+
+    #[test]
+    fn windows_paths_name_a_drive_or_start_from_the_user_folder_and_nothing_else() {
+        let home = Path::new(r"C:\Users\Ann");
+        let ok = |p: &str| windows_path(p, home).unwrap().to_string_lossy().to_string();
+        assert_eq!(ok(r"C:\Users\Ann\f.txt"), r"C:\Users\Ann\f.txt");
+        assert_eq!(ok("c:/Users/Ann/f.txt"), r"C:\Users\Ann\f.txt");
+        assert_eq!(ok(r"D:\"), r"D:\");
+        assert_eq!(ok(r"D:\a\\b\.\c"), r"D:\a\b\c");
+        assert_eq!(ok("f.txt"), r"C:\Users\Ann\f.txt");
+        assert_eq!(ok("sub/dir/f.txt"), r"C:\Users\Ann\sub\dir\f.txt");
+        assert_eq!(ok(""), r"C:\Users\Ann\");
+        assert_eq!(ok("."), r"C:\Users\Ann\");
+        assert_eq!(ok(r"..\other\f.txt"), r"C:\Users\Ann\..\other\f.txt");
+        assert_eq!(ok("über/ñ.txt"), r"C:\Users\Ann\über\ñ.txt");
+        assert_eq!(
+            ok(r"C:\Program Files\x y\f.txt"),
+            r"C:\Program Files\x y\f.txt"
+        );
+        assert_eq!(
+            windows_path("f.txt", Path::new(r"C:\Users\Ann\")).unwrap(),
+            PathBuf::from(r"C:\Users\Ann\f.txt")
+        );
+        for bad in [
+            r"\\server\share\f.txt",
+            r"//server/share/f.txt",
+            r"\\?\C:\f.txt",
+            r"\\.\COM1",
+            r"\f.txt",
+            "/f.txt",
+            "/etc/passwd",
+            "C:",
+            "C:f.txt",
+            r"C:\a:stream",
+            "f.txt:stream",
+            "f.txt::$DATA",
+            "NUL",
+            r"C:\x\nul.txt",
+            r"C:\x\COM1",
+            "con.log",
+            "trailing.",
+            "trailing ",
+            r"C:\x\trailing.\f",
+            "a<b",
+            "a?b",
+            "a*b",
+            "x\0y",
+        ] {
+            assert!(windows_path(bad, home).is_err(), "{bad:?}");
+        }
+        let e = windows_path(r"\\evil\share\x", home).unwrap_err();
+        assert!(e.contains("not used"), "{e}");
     }
 }
