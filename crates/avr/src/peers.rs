@@ -109,26 +109,47 @@ pub struct Lock(std::fs::File);
 
 impl Drop for Lock {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the descriptor is ours and open for the life of `self`.
+            unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.0.unlock();
+        }
+    }
+}
+
+/// Try to take the lock without waiting: `true` when it is ours now.
+fn try_lock(f: &std::fs::File) -> bool {
+    #[cfg(unix)]
+    {
         use std::os::fd::AsRawFd;
-        // SAFETY: the descriptor is ours and open for the life of `self`.
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        // SAFETY: the descriptor is ours and open.
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        f.try_lock().is_ok()
     }
 }
 
 pub fn lock(dir: &Path) -> Result<Lock, String> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts
         .open(dir.join(LOCK))
         .map_err(|e| format!("cannot open {LOCK}: {e}"))?;
     let end = Instant::now() + LOCK_WAIT;
     loop {
-        // SAFETY: the descriptor is ours and open.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        if try_lock(&f) {
             return Ok(Lock(f));
         }
         if Instant::now() >= end {

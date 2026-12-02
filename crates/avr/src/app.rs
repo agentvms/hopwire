@@ -5,8 +5,8 @@
 
 use crate::provider::{self, provider, words, Ask};
 use crate::{
-    anyend, cloud, cmds, config, credential, fingerprint, keys, live, mount, peers, picker, remote,
-    route, said, service, store, ui, view,
+    anyend, cloud, cmds, config, credential, fingerprint, keys, live, mount, peers, picker,
+    platform, remote, route, said, service, store, ui, view,
 };
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,9 @@ struct Cli {
     /// Do not touch the background service (containers, tests); share with `{bin} run` instead.
     #[arg(long, global = true)]
     no_service: bool,
+    /// Started by the background service: give up the console window it was started with (Windows).
+    #[arg(long, global = true, hide = true)]
+    service: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -361,12 +364,11 @@ fn parse_cli() -> Cli {
     Cli::from_arg_matches(&c.get_matches()).unwrap_or_else(|e| e.exit())
 }
 
-fn config_dir(cli: &Cli) -> PathBuf {
-    cli.config_dir.clone().unwrap_or_else(|| {
-        provider::default_config_dir(&PathBuf::from(
-            std::env::var_os("HOME").unwrap_or_else(|| ".".into()),
-        ))
-    })
+fn config_dir(cli: &Cli) -> Result<PathBuf, String> {
+    match &cli.config_dir {
+        Some(d) => Ok(d.clone()),
+        None => platform::config_dir(&platform::System, words()),
+    }
 }
 
 fn read_credential(file: Option<&Path>) -> Result<Option<credential::CredentialFile>, String> {
@@ -466,7 +468,7 @@ async fn pick_one(
     all: Vec<store::Entry>,
 ) -> Result<store::Entry, u8> {
     let facts = ui::Facts::detect(2);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = platform::home_dir(&platform::System);
     let ui = ui::Ui::new(ui::looks(&facts), facts.cols, home.as_deref());
     let legacy = all.len() == 1;
     let rows: Vec<picker::Row> = all
@@ -538,6 +540,11 @@ fn split_cp_paths(
             continue;
         };
         if prefix.is_empty() {
+            out.push(p);
+            continue;
+        }
+        // `C:\Users\Ann\notes.txt` is a file on a drive, not the machine called C
+        if cfg!(windows) && platform::is_windows_drive_path(&p) {
             out.push(p);
             continue;
         }
@@ -616,7 +623,13 @@ pub async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     }
-    let dir = config_dir(&cli);
+    let dir = match config_dir(&cli) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{}: {e}", words().bin);
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     match run(cli, dir).await {
         Ok(0) => std::process::ExitCode::SUCCESS,
         Ok(code) => std::process::ExitCode::from(code),
@@ -628,16 +641,30 @@ pub async fn main() -> std::process::ExitCode {
 }
 
 async fn run(cli: Cli, dir: PathBuf) -> Result<u8, String> {
+    if cli.service {
+        link_remote::term::detach_console();
+    }
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let reserved = reserved_names();
     // an older single-machine config moves into the machines folder, silently, before anything reads it
     store::migrate(&dir, &reserved)?;
     let key = cmds::device_key(&dir)?;
-    let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
-    let default_dir = provider::default_config_dir(&home);
+    let home = platform::home_dir(&platform::System).ok_or(if cfg!(windows) {
+        "USERPROFILE is not set"
+    } else {
+        "HOME is not set"
+    })?;
+    let default_dir = platform::config_dir(&platform::System, words())?;
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let exe = std::env::current_exe()
         .and_then(std::fs::canonicalize)
+        .map(|p| {
+            if cfg!(windows) {
+                platform::plain_windows_path(&p)
+            } else {
+                p
+            }
+        })
         .map_err(|e| e.to_string())?;
     let native = service::native(&home);
     let real_cloud = cloud::Real {
@@ -1359,24 +1386,12 @@ fn spawn_keeper(w: Arc<dyn provider::Watch>) {
 
 /// The service of a computer that shares no folder: it only keeps the Cloud folder in step with the card.
 async fn serve_cloud_only(w: Arc<dyn provider::Watch>) {
-    #[cfg(unix)]
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut term = crate::sig::Terminate::new();
     eprintln!("{}", said::SERVICE_CLOUD_ONLY);
-    #[cfg(unix)]
-    let term_wait = async {
-        match term.as_mut() {
-            Some(t) => {
-                t.recv().await;
-            }
-            None => std::future::pending::<()>().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let term_wait = std::future::pending::<()>();
     tokio::select! {
         _ = w.keep(cloud_every()) => {}
         _ = tokio::signal::ctrl_c() => {}
-        _ = term_wait => {}
+        _ = term.recv() => {}
     }
 }
 
@@ -1403,9 +1418,7 @@ async fn serve_folder(
     let root = Arc::new(
         link_files::Root::open(&folder).map_err(|e| format!("{}: {e}", folder.display()))?,
     );
-    #[cfg(unix)]
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|e| e.to_string())?;
+    let mut term = crate::sig::Terminate::try_new().map_err(|e| e.to_string())?;
     eprintln!("sharing {} (Ctrl-C to stop)", folder.display());
     loop {
         let round = serve_round(&key, &folder, &root, &to, dir, watch.as_ref(), &mut term).await?;
@@ -1445,7 +1458,7 @@ async fn serve_round(
     to: &Target,
     dir: &Path,
     watch: Option<&Arc<dyn provider::Watch>>,
-    #[cfg(unix)] term: &mut tokio::signal::unix::Signal,
+    term: &mut crate::sig::Terminate,
 ) -> Result<Round, String> {
     let registry = Registry::new();
     let service = link_files::serve(&registry, root.clone())
@@ -1526,13 +1539,9 @@ async fn serve_round(
             route::write_link(dir, kind, &line);
             last = line;
         }
-        #[cfg(unix)]
-        let term_wait = term.recv();
-        #[cfg(not(unix))]
-        let term_wait = std::future::pending::<Option<()>>();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break Round::Quit,
-            _ = term_wait => break Round::Quit,
+            _ = term.recv() => break Round::Quit,
             r = state.changed() => if r.is_err() { break Round::Quit },
             _ = tick.tick() => { asking = false; }
             v = vrx.recv() => {

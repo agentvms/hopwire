@@ -4,6 +4,7 @@
 //! named channels over one end-to-end encrypted connection; files are the first user, terminals
 //! and port forwards could be later ones. See `docs/protocol.md`.
 
+pub mod acl;
 pub mod answer;
 pub mod client;
 mod dial;
@@ -19,6 +20,10 @@ pub mod server;
 pub mod session;
 pub mod set;
 pub mod stun;
+#[cfg(windows)]
+mod winacl;
+#[cfg(windows)]
+pub use winacl::current_user_sid;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 

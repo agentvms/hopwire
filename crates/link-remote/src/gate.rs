@@ -13,8 +13,11 @@ use std::time::Duration;
 use link_core::registry::Handler;
 use link_core::{PublicKey, Registry, Stream};
 
+use crate::forward;
+#[cfg(unix)]
 use crate::proto::{CP, EXEC, SHELL};
-use crate::{cp, exec, forward, shell};
+#[cfg(unix)]
+use crate::{cp, exec, shell};
 
 /// What a peer may be given.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -28,20 +31,28 @@ pub enum Thing {
 /// May this peer (by its authenticated key) have this thing now? Called at every stream open and every tick.
 pub type Permit = Arc<dyn Fn(&PublicKey, Thing) -> bool + Send + Sync>;
 
-/// Register `exec`, `shell`, `cp`, `fwd` and `rfwd` on `registry`, each behind `permit`.
+/// Register `exec`, `shell`, `cp`, `fwd` and `rfwd` on `registry`, each behind `permit` (on Windows only `fwd` and `rfwd`: it is not yet a far end for
+/// shell, run and copy).
 pub fn serve_gated(registry: &Registry, permit: Permit, tick: Duration) {
     let inner = Registry::new();
-    exec::serve(&inner);
-    shell::serve(&inner);
-    cp::serve(&inner);
+    #[cfg(unix)]
+    {
+        exec::serve(&inner);
+        shell::serve(&inner);
+        cp::serve(&inner);
+    }
     forward::serve(&inner);
-    for (channel, thing) in [
+    let channels = [
+        #[cfg(unix)]
         (EXEC, Thing::Shell),
+        #[cfg(unix)]
         (SHELL, Thing::Shell),
+        #[cfg(unix)]
         (CP, Thing::Shell),
         (forward::FWD, Thing::Ports),
         (forward::RFWD, Thing::Ports),
-    ] {
+    ];
+    for (channel, thing) in channels {
         let handler = inner
             .handler(channel)
             .expect("every gated channel is registered above");

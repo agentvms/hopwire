@@ -27,5 +27,9 @@ rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pe
 serde_json = "1.0.154"
 serde = { version = "1.0.229", features = ["derive"] }
 
+[target.'cfg(windows)'.dependencies]
+# Key files: the access list a new one is made with and the check on load; bindings only, no native library.
+windows-sys = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
 [dev-dependencies]
 link-core = { path = ".", features = ["testkit"] }

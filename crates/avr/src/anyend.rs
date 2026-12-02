@@ -226,16 +226,20 @@ impl Asker for Terminal {
 
 /// The name of the user this program runs as.
 fn user_name() -> String {
-    // SAFETY: getpwuid returns a pointer to static storage or null; the name is copied at once.
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if !pw.is_null() {
-            if let Ok(n) = std::ffi::CStr::from_ptr((*pw).pw_name).to_str() {
-                return n.to_string();
+    #[cfg(unix)]
+    {
+        // SAFETY: getpwuid returns a pointer to static storage or null; the name is copied at once.
+        unsafe {
+            let pw = libc::getpwuid(libc::getuid());
+            if !pw.is_null() {
+                if let Ok(n) = std::ffi::CStr::from_ptr((*pw).pw_name).to_str() {
+                    return n.to_string();
+                }
             }
         }
     }
-    std::env::var("USER").unwrap_or_else(|_| "this user".into())
+    let var = if cfg!(windows) { "USERNAME" } else { "USER" };
+    std::env::var(var).unwrap_or_else(|_| "this user".into())
 }
 
 /// `<bin> allow <peer> shell|ports`: asks at a terminal. The bool is whether anything changed.
@@ -250,6 +254,9 @@ pub fn allow(
             "a folder is shared with: {} share <folder> --with {peer}",
             bin()
         ));
+    }
+    if cfg!(windows) && thing == Thing::Shell {
+        return Err("a shell, commands and copies into a Windows computer are not available yet; ports can be allowed".into());
     }
     peers::find(dir, peer)?; // an unknown name is said before anything is asked
     if !asker.is_terminal() {

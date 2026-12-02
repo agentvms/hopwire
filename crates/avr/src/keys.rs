@@ -6,7 +6,6 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::os::fd::RawFd;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
@@ -178,7 +177,7 @@ impl<B: Bytes> Input for Keys<B> {
 }
 
 /// The real terminal, one byte at a time.
-pub struct Tty(pub RawFd);
+pub struct Tty(pub link_remote::term::Fd);
 
 impl Bytes for Tty {
     fn byte(&mut self) -> io::Result<Option<u8>> {
@@ -186,14 +185,7 @@ impl Bytes for Tty {
     }
 
     fn ready(&mut self, ms: u64) -> bool {
-        let mut p = libc::pollfd {
-            fd: self.0,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: poll on one valid pollfd for a bounded time.
-        let n = unsafe { libc::poll(&mut p, 1, i32::try_from(ms).unwrap_or(i32::MAX)) };
-        n != 0 // an error or a hangup is "something to read": the read says what
+        link_remote::term::wait_readable(self.0, ms)
     }
 }
 

@@ -11,22 +11,29 @@
 //! `link_files::Root::resolve` under the destination folder: nothing is joined by hand, nothing lands outside, and names the
 //! shared-folder rules always hide (`.ssh`, `.env*`, ...) are skipped and reported.
 
-#[allow(unused_imports)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
-use link_core::msg::{self, MsgReceiver, MsgSender};
-use link_core::{Registry, Stream};
+#[cfg(unix)]
+use link_core::msg::MsgReceiver;
+use link_core::msg::{self, MsgSender};
+#[cfg(unix)]
+use link_core::Registry;
+use link_core::Stream;
 use link_files::root::clean;
 use link_files::Root;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::proto::{Msg, CP, PIECE};
+use crate::fsmode;
+#[cfg(unix)]
+use crate::proto::CP;
+use crate::proto::{Msg, PIECE};
 
+#[cfg(unix)]
 const FIRST: Duration = Duration::from_secs(10);
 
 /// Test hook: flip one bit in the first data piece of every file sent (in this process).
@@ -85,7 +92,6 @@ fn walk(
     recursive: bool,
     skipped: &mut Vec<String>,
 ) -> Result<Vec<Item>, String> {
-    use std::os::unix::fs::PermissionsExt;
     let mut out = Vec::new();
     for (path, name) in tops {
         let md =
@@ -106,7 +112,7 @@ fn walk(
                     rel: rel.clone(),
                     dir: true,
                     size: 0,
-                    mode: dmd.permissions().mode() & 0o777,
+                    mode: fsmode::of(&dmd),
                 });
                 let mut kids: Vec<_> = std::fs::read_dir(&dir)
                     .map_err(|e| format!("{}: {}", dir.display(), words(&e)))?
@@ -134,7 +140,7 @@ fn walk(
                             rel: krel,
                             dir: false,
                             size: kmd.len(),
-                            mode: kmd.permissions().mode() & 0o777,
+                            mode: fsmode::of(&kmd),
                         });
                     } else {
                         skipped.push(format!("{krel}: not a regular file"));
@@ -148,7 +154,7 @@ fn walk(
                 rel: name.clone(),
                 dir: false,
                 size: md.len(),
-                mode: md.permissions().mode() & 0o777,
+                mode: fsmode::of(&md),
             });
         } else {
             return Err(format!("{}: not a regular file or folder", path.display()));
@@ -291,6 +297,7 @@ enum Place {
     /// The computer's side: every name goes through `Root::resolve` under the destination folder.
     Guarded(Root),
     /// The machine's side, for what the person's own computer sends to their own machine.
+    #[cfg(unix)]
     Plain(PathBuf),
 }
 
@@ -349,12 +356,25 @@ impl Receiver {
 
     /// `Ok(None)`: skip this name (with the reason noted). `Err`: the sender is not to be trusted; end the copy.
     fn resolve(&mut self, rel: &str) -> Result<Option<PathBuf>, String> {
+        self.resolve_for(rel, cfg!(windows))
+    }
+
+    /// `resolve` for a system that does (`windows`) or does not hold the names Windows refuses: such a name is skipped and reported, not written.
+    fn resolve_for(&mut self, rel: &str, windows: bool) -> Result<Option<PathBuf>, String> {
         let rel = self.rename(rel);
         let cleaned = clean(&rel).map_err(|_| {
             format!("the other side sent an unsafe name ({rel:?}); nothing more was written")
         })?;
         if cleaned.is_empty() {
             return Err("the other side sent an empty name".into());
+        }
+        if windows {
+            if let Some(bad) = link_files::root::windows_unsafe_component(&cleaned) {
+                self.summary.skipped.push(format!(
+                    "{cleaned}: the name {bad:?} cannot be used on Windows, not copied"
+                ));
+                return Ok(None);
+            }
         }
         match &self.place {
             Place::Guarded(root) => match root.resolve(&cleaned, false) {
@@ -366,6 +386,7 @@ impl Receiver {
                     Ok(None)
                 }
             },
+            #[cfg(unix)]
             Place::Plain(base) => Ok(Some(base.join(cleaned))),
         }
     }
@@ -415,10 +436,10 @@ impl Receiver {
                             std::process::id(),
                             TMP_SEQ.fetch_add(1, Ordering::Relaxed)
                         ));
-                        let file = tokio::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .mode(0o600) // private while partial; the real mode is applied at the end
+                        let mut opts = tokio::fs::OpenOptions::new();
+                        opts.write(true).create_new(true);
+                        fsmode::private(&mut opts); // private while partial; the real mode is applied at the end
+                        let file = opts
                             .open(&tmp)
                             .await
                             .map_err(|e| format!("{}: {}", dest.display(), words(&e)))?;
@@ -469,9 +490,8 @@ impl Receiver {
                     return Err("the transfer ended in the middle of a file".into());
                 }
                 // folder modes last, so a read-only folder does not stop its own contents
-                use std::os::unix::fs::PermissionsExt;
                 for (p, mode) in self.dirs.drain(..).rev() {
-                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode));
+                    fsmode::apply_dir(&p, mode);
                 }
                 self.finished = true;
                 return Ok(true);
@@ -488,7 +508,6 @@ impl Receiver {
     }
 
     async fn finish_file(&mut self, mut c: Cur, want: [u8; 32]) -> Result<(), String> {
-        use std::os::unix::fs::PermissionsExt;
         let name = c.rel.clone();
         let fail = |tmp: PathBuf, why: String| async move {
             let _ = tokio::fs::remove_file(&tmp).await;
@@ -512,10 +531,11 @@ impl Receiver {
             )
             .await;
         }
-        let _ = tokio::fs::set_permissions(&c.tmp, std::fs::Permissions::from_mode(c.mode)).await;
+        fsmode::apply_file_before_rename(&c.tmp, c.mode).await;
         if let Err(e) = tokio::fs::rename(&c.tmp, &c.dest).await {
             return fail(c.tmp, format!("{name}: {}", words(&e))).await;
         }
+        fsmode::apply_file_after_rename(&c.dest, c.mode).await;
         self.summary.files += 1;
         self.summary.bytes += c.size;
         Ok(())
@@ -566,6 +586,7 @@ fn plan_dest(
 
 // ---------------------------------------------------------------------------------------------- machine side
 
+#[cfg(unix)]
 pub fn serve(registry: &Registry) {
     registry.handle(CP, |stream| {
         tokio::spawn(handle(stream));
@@ -573,6 +594,7 @@ pub fn serve(registry: &Registry) {
 }
 
 /// A machine-side path: absolute as given, otherwise under the user's home.
+#[cfg(unix)]
 fn machine_path(p: &str) -> Result<PathBuf, String> {
     if p.contains('\0') {
         return Err("bad path".into());
@@ -585,6 +607,7 @@ fn machine_path(p: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(home).join(if p.is_empty() { "." } else { p }))
 }
 
+#[cfg(unix)]
 async fn handle(stream: Stream) {
     let (tx, mut rx) = msg::split(stream);
     let Ok(Some(first)) = tokio::time::timeout(FIRST, rx.recv()).await else {
@@ -597,6 +620,7 @@ async fn handle(stream: Stream) {
     }
 }
 
+#[cfg(unix)]
 async fn machine_receive(tx: MsgSender, mut rx: MsgReceiver, dest: String, tops: u32) {
     let fail = |t: String| async {
         let _ = send(&tx, &Msg::Failed { code: 1, text: t }).await;
@@ -643,6 +667,7 @@ async fn machine_receive(tx: MsgSender, mut rx: MsgReceiver, dest: String, tops:
     }
 }
 
+#[cfg(unix)]
 async fn machine_send(tx: MsgSender, paths: Vec<String>, recursive: bool) {
     let fail = |t: String| async {
         let _ = send(&tx, &Msg::Failed { code: 1, text: t }).await;
@@ -799,5 +824,34 @@ pub async fn download(
                 return Err(CpError::failed("unreadable message from the machine"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn guarded() -> Receiver {
+        let d = std::env::temp_dir().join(format!("cp-win-names-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        Receiver::new(Place::Guarded(Root::open(&d).unwrap()), None)
+    }
+
+    #[test]
+    fn on_windows_a_name_it_cannot_hold_is_skipped_and_reported_not_written() {
+        let mut r = guarded();
+        for name in ["dir/a:b", "NUL.txt", "x/y?z", "tail."] {
+            assert_eq!(r.resolve_for(name, true), Ok(None), "{name}");
+        }
+        assert_eq!(r.summary.skipped.len(), 4);
+        assert!(
+            r.summary.skipped[0].contains("cannot be used on Windows"),
+            "{:?}",
+            r.summary.skipped
+        );
+        // an ordinary name is let through, and a Unix system keeps every name it always held
+        assert!(r.resolve_for("dir/ok.txt", true).unwrap().is_some());
+        assert!(r.resolve_for("dir/a:b", false).unwrap().is_some());
+        assert!(r.resolve_for("NUL.txt", false).unwrap().is_some());
     }
 }

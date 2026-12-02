@@ -220,9 +220,8 @@ pub async fn shell(key: KeyPair, to: Target, dir: &Path, shell: String) -> Resul
     use link_remote::exec::Ended;
     use link_remote::shell::{run, Event};
     use link_remote::term::{self, RawGuard};
-    use std::os::fd::AsRawFd;
 
-    let (stdin, stdout) = (std::io::stdin().as_raw_fd(), std::io::stdout().as_raw_fd());
+    let (stdin, stdout) = (term::STDIN, term::STDOUT);
     if !term::is_tty(stdin) || !term::is_tty(stdout) {
         return Err(format!(
             "a shell needs a terminal here; in scripts use `{bin} run -- <command>` instead",
@@ -237,7 +236,7 @@ pub async fn shell(key: KeyPair, to: Target, dir: &Path, shell: String) -> Resul
             return Ok(LINK_FAILED);
         }
     };
-    let size = link_remote::pty::get_size(stdout).unwrap_or((24, 80));
+    let size = term::window_size(stdout).unwrap_or((24, 80));
     let term_name = std::env::var("TERM").unwrap_or_else(|_| "xterm".into());
     term::restore_on_panic();
     let guard = RawGuard::new(stdin).map_err(|e| format!("cannot use this terminal: {e}"))?;
@@ -265,34 +264,8 @@ pub async fn shell(key: KeyPair, to: Target, dir: &Path, shell: String) -> Resul
             }
         });
     }
-    // window changes
-    let winch = tokio::spawn(async move {
-        let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
-        else {
-            return;
-        };
-        while sig.recv().await.is_some() {
-            if let Some((rows, cols)) = link_remote::pty::get_size(stdout) {
-                if ev_tx.send(Event::Resize { rows, cols }).await.is_err() {
-                    break;
-                }
-            }
-        }
-    });
-    // SIGTERM / SIGHUP: put the terminal back, then go
-    let hup = tokio::spawn(async move {
-        use tokio::signal::unix::{signal, SignalKind};
-        let (Ok(mut t), Ok(mut h)) = (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::hangup()),
-        ) else {
-            return;
-        };
-        tokio::select! { _ = t.recv() => {}, _ = h.recv() => {} }
-        term::restore_now();
-        std::process::exit(143);
-    });
+    let winch = tokio::spawn(window_changes(stdout, ev_tx));
+    let hup = tokio::spawn(hangup_exit());
 
     let ended = run(stream, shell, term_name, size, ev_rx, tokio::io::stdout()).await;
     winch.abort();
@@ -317,6 +290,71 @@ pub async fn shell(key: KeyPair, to: Target, dir: &Path, shell: String) -> Resul
     };
     conn.finish().await;
     Ok(code)
+}
+
+/// Tell the shell on the other side when this terminal's size changes: on Unix when the system says so (SIGWINCH).
+#[cfg(unix)]
+async fn window_changes(fd: link_remote::term::Fd, ev_tx: mpsc::Sender<link_remote::shell::Event>) {
+    let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+    else {
+        return;
+    };
+    while sig.recv().await.is_some() {
+        if let Some((rows, cols)) = link_remote::term::window_size(fd) {
+            if ev_tx
+                .send(link_remote::shell::Event::Resize { rows, cols })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+}
+
+/// The same on Windows, where the console sends no notice for a window that stays a terminal: look a few times a second.
+#[cfg(windows)]
+async fn window_changes(fd: link_remote::term::Fd, ev_tx: mpsc::Sender<link_remote::shell::Event>) {
+    let mut last = link_remote::term::window_size(fd);
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let now = link_remote::term::window_size(fd);
+        if now != last {
+            last = now;
+            if let Some((rows, cols)) = now {
+                if ev_tx
+                    .send(link_remote::shell::Event::Resize { rows, cols })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// SIGTERM / SIGHUP (Unix) or the console closing (Windows): put the terminal back, then go.
+#[cfg(unix)]
+async fn hangup_exit() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (Ok(mut t), Ok(mut h)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    ) else {
+        return;
+    };
+    tokio::select! { _ = t.recv() => {}, _ = h.recv() => {} }
+    link_remote::term::restore_now();
+    std::process::exit(143);
+}
+
+#[cfg(windows)]
+async fn hangup_exit() {
+    let mut t = crate::sig::Terminate::new();
+    t.recv().await;
+    link_remote::term::restore_now();
+    std::process::exit(143);
 }
 
 /// Which way a copy goes, from the `:` marks.
@@ -519,7 +557,7 @@ pub async fn desktop(key: KeyPair, to: Target, dir: &Path, no_browser: bool, sta
     if !no_browser {
         open_browser(&url);
     }
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut term = crate::sig::Terminate::new();
     let counters = local.stats();
     let conn2 = conn.clone();
     let ticker = async move {
@@ -535,7 +573,7 @@ pub async fn desktop(key: KeyPair, to: Target, dir: &Path, no_browser: bool, sta
     tokio::select! {
         _ = ticker => {}
         _ = tokio::signal::ctrl_c() => {}
-        _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending().await } } => {}
+        _ = term.recv() => {}
     }
     drop(local);
     0
@@ -656,10 +694,10 @@ fn refused_exit(r: link_remote::forward::Refused, what: &str) -> i32 {
 }
 
 async fn until_interrupted() {
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut term = crate::sig::Terminate::new();
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
-        _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending().await } } => {}
+        _ = term.recv() => {}
     }
 }
 

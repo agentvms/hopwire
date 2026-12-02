@@ -101,8 +101,13 @@ impl KeyPair {
         (out != [0u8; 32]).then_some(out)
     }
 
-    /// Load from a file of two hex lines: private key, then public key.
+    /// Load from a file of two hex lines: private key, then public key. On Windows a file that other people can open is refused first (`acl.rs`).
     pub fn load(path: &Path) -> std::io::Result<KeyPair> {
+        #[cfg(windows)]
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => crate::acl::verify(&crate::winacl::System, path)?,
+            Err(e) => return Err(e),
+        }
         let text = std::fs::read_to_string(path)?;
         let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad key file");
         let mut lines = text.lines();
@@ -187,22 +192,31 @@ fn damaged(path: &Path, e: std::io::Error) -> std::io::Error {
     }
 }
 
-/// Write a file readable by its owner only.
+/// Write a file readable by its owner only. Unix: mode 0600 at creation. Windows: created with an access list for the person alone, with inheritance
+/// cut off, before any byte is written (`acl.rs`).
 pub fn write_private(path: &Path, data: &[u8], create_new: bool) -> std::io::Result<()> {
     use std::io::Write;
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true);
-    if create_new {
-        o.create_new(true);
-    } else {
-        o.create(true).truncate(true);
+    #[cfg(windows)]
+    {
+        let mut f = crate::winacl::create_private(path, create_new)?;
+        f.write_all(data)
     }
-    #[cfg(unix)]
-    o.mode(0o600);
-    let mut f = o.open(path)?;
-    f.write_all(data)
+    #[cfg(not(windows))]
+    {
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true);
+        if create_new {
+            o.create_new(true);
+        } else {
+            o.create(true).truncate(true);
+        }
+        #[cfg(unix)]
+        o.mode(0o600);
+        let mut f = o.open(path)?;
+        f.write_all(data)
+    }
 }
 
 /// The platform's per-device credential. It never shows in Debug or logs.

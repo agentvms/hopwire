@@ -44,6 +44,13 @@ cargo fmt --all --check
 step "cargo clippy"
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
+step "cargo clippy (the Windows build: x86_64-pc-windows-gnu, zig for the C parts; skipped with a notice when zig is not installed)"
+if python3 -m ziglang version > /dev/null 2>&1; then
+    bash scripts/clippy-windows.sh
+else
+    echo "check.sh: zig is not installed, so the Windows build is not linted here (bash scripts/install-cross-tools.sh installs it)"
+fi
+
 step "cargo test"
 cargo test --workspace --locked
 

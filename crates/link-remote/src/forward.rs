@@ -363,6 +363,24 @@ fn refused_words(e: Refused, what: &str) -> String {
     }
 }
 
+/// Connect the forwarded stream to a Unix socket on this computer. Windows has none here: the person is told so.
+#[cfg(unix)]
+async fn connect_unix(path: &str, tx: Arc<MsgSender>, srx: MsgReceiver, log: &LogFn) {
+    match tokio::time::timeout(CONNECT, tokio::net::UnixStream::connect(path)).await {
+        Ok(Ok(s)) => pipe_tcp(s, tx, srx).await,
+        _ => log(format!(
+            "nothing answers on the socket {path} on this computer"
+        )),
+    }
+}
+
+#[cfg(not(unix))]
+async fn connect_unix(path: &str, _tx: Arc<MsgSender>, _srx: MsgReceiver, log: &LogFn) {
+    log(format!(
+        "a unix socket ({path}) cannot be reached from a Windows computer"
+    ));
+}
+
 /// Machine to computer: the machine listens on its `127.0.0.1:<remote>`; each connection goes to `target`.
 pub struct Expose {
     task: JoinHandle<End>,
@@ -403,14 +421,7 @@ impl Expose {
                     };
                     let unix = target.strip_prefix("unix:");
                     if let Some(path) = unix {
-                        match tokio::time::timeout(CONNECT, tokio::net::UnixStream::connect(path))
-                            .await
-                        {
-                            Ok(Ok(s)) => pipe_tcp(s, tx, srx).await,
-                            _ => log(format!(
-                                "nothing answers on the socket {path} on this computer"
-                            )),
-                        }
+                        connect_unix(path, tx, srx, &log).await;
                         return;
                     }
                     match tokio::time::timeout(CONNECT, TcpStream::connect(target.as_str())).await {
