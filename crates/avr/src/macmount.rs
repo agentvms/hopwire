@@ -10,8 +10,9 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::toolrun::{run, secret_of};
 
 /// How long `mount_webdav` may take (it fetches the first listing from the local server).
 pub const MOUNT_WAIT: Duration = Duration::from_secs(30);
@@ -58,86 +59,6 @@ impl Tools {
                 )
             })
     }
-}
-
-/// What a tool did: whether it succeeded, and what it said (cleaned, in full: `mount`'s list is read from it).
-#[derive(Debug)]
-pub struct Done {
-    pub ok: bool,
-    pub said: String,
-}
-
-impl Done {
-    /// What it said, cut short for a message to a person.
-    fn short(&self) -> String {
-        let end = self.said.floor_char_boundary(2000);
-        self.said[..end].to_string()
-    }
-}
-
-/// Run `program` with `args` and wait at most `wait` for it. Its words go to a file (`scratch`) and not a pipe: a helper the tool leaves
-/// running would otherwise keep a pipe open and this would wait for it. `clean` is removed from what it said.
-fn run(
-    program: &Path,
-    args: &[&OsStr],
-    wait: Duration,
-    scratch: &Path,
-    clean: &[&str],
-) -> Result<Done, String> {
-    let sink = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(scratch)
-            .map_err(|e| format!("{}: {e}", scratch.display()))?
-    };
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(sink.try_clone().map_err(|e| e.to_string())?)
-        .stderr(sink)
-        .spawn()
-        .map_err(|e| format!("cannot run {}: {e}", program.display()))?;
-    let end = Instant::now() + wait;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_file(scratch);
-                return Err(format!(
-                    "{} did not finish within {} seconds",
-                    program
-                        .file_name()
-                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
-                    wait.as_secs()
-                ));
-            }
-            Err(e) => return Err(format!("{}: {e}", program.display())),
-        }
-    };
-    let mut said = std::fs::read_to_string(scratch).unwrap_or_default();
-    let _ = std::fs::remove_file(scratch);
-    for c in clean.iter().filter(|c| !c.is_empty()) {
-        said = said.replace(c, "(local address)");
-    }
-    Ok(Done {
-        ok: status.success(),
-        said: said.trim().to_string(),
-    })
-}
-
-/// The secret path of a loopback address (`http://127.0.0.1:<port>/<secret>/`), to be kept out of anything said.
-fn secret_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .and_then(|r| r.split_once('/'))
-        .map_or("", |(_, p)| p.trim_matches('/'))
 }
 
 /// Open `url` at `point` with `mount_webdav`, as this user, with no dialogs (`-S`). The folder is shown as `name` in Finder. A
@@ -236,9 +157,10 @@ pub fn is_open(text: &str, port: u16, point: &Path) -> bool {
         .any(|(src, at)| src.starts_with(&from) && at == point)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     const LIST: &str = "\
 /dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n\

@@ -719,6 +719,7 @@ async fn receive(req: Request<Incoming>) -> Result<Staged, Early> {
     ));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);

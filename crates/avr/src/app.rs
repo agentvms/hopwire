@@ -235,12 +235,12 @@ enum Cmd {
         name: String,
     },
     /// Open the cloud machine's folder on this computer as an ordinary folder, in place: files are fetched when you open them,
-    /// and what you change goes back. Runs in the background until `{bin} unmount`. On Linux (needs FUSE) and on a Mac.
+    /// and what you change goes back. Runs in the background until `{bin} unmount`. On Linux (needs FUSE), on a Mac, and on Windows (as a drive letter).
     #[command(
-        after_help = "Examples:\n  {bin} mount                     open it at ~/cloud-<machine name>\n  {bin} mount bear ~/bear         a named machine, at a place you choose\n\nThe place must be empty (or new), and not inside the folder this computer shares with a cloud machine. If the cloud machine\nstops, files you already opened keep opening, other files give an error within 10 seconds, and it reconnects by itself when\nthe cloud machine is back; the same when this computer sleeps."
+        after_help = "Examples:\n  {bin} mount                     open it at ~/cloud-<machine name>\n  {bin} mount bear ~/bear         a named machine, at a place you choose\n\nThe place must be empty (or new), and not inside the folder this computer shares with a cloud machine. If the cloud machine\nstops, files you already opened keep opening, other files give an error within 10 seconds, and it reconnects by itself when\nthe cloud machine is back; the same when this computer sleeps.\n\nOn Windows the folder opens as a drive letter, not a folder: `{bin} mount bob X:`, or `{bin} mount bob` for the first free letter from Z down; `{bin} unmount X:` closes it.\nWindows opens it through its built-in WebDAV client (no installer, no administrator), which has limits:\n  - The WebClient service must be running. If a folder does not open, start it from a PowerShell opened as administrator: Start-Service WebClient\n  - Windows refuses files over 50 MB by default. Move big files with `{bin} cp`.\n  - A big folder is slow: Windows asks for every listing and fetches a file whole when it opens it.\n  - Microsoft has marked WebDAV in Windows as deprecated: it works today and may be taken out of a later Windows."
     )]
     Mount {
-        /// The machine (when this computer has several) and/or the place to open it; the place is the one that is not a machine name.
+        /// The machine (when this computer has several) and/or the place to open it; the place is the one that is not a machine name (on Windows a drive letter such as X:).
         #[arg(num_args = 0..=2, value_name = "MACHINE] [FOLDER")]
         args: Vec<String>,
         /// The background process itself; `{bin} mount` starts it.
@@ -1135,7 +1135,12 @@ async fn run(cli: Cli, dir: PathBuf) -> Result<u8, String> {
                     let point = dir_arg.ok_or("the background process needs the folder to open")?;
                     return mount::serve(key, p.target, &p.entry, &point, &home).await;
                 }
-                let dir_arg = dir_arg.or_else(|| Some(home.join(format!("from-{}", p.entry.name))));
+                // a folder opens at a drive letter on Windows: none given is the first free one
+                let dir_arg = if cfg!(windows) {
+                    dir_arg
+                } else {
+                    dir_arg.or_else(|| Some(home.join(format!("from-{}", p.entry.name))))
+                };
                 return mount::start(mount::StartArgs {
                     root: &dir,
                     entry: &p.entry,
@@ -1580,6 +1585,33 @@ async fn serve_round(
 
 #[cfg(test)]
 mod tests {
+    /// What the help of `mount` says about Windows is what the command says when a folder opens: the same four limits.
+    #[test]
+    fn the_help_of_mount_names_every_limit_the_command_says_on_windows() {
+        let mut c = super::command();
+        let help = c
+            .find_subcommand_mut("mount")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for phrase in [
+            "WebClient service must be running",
+            "Start-Service WebClient",
+            "files over 50 MB",
+            "A big folder is slow",
+            "deprecated",
+            "drive letter",
+        ] {
+            assert!(help.contains(phrase), "{phrase}: {help}");
+            if phrase != "drive letter" {
+                assert!(
+                    crate::winmount::limits_words().join("\n").contains(phrase),
+                    "the command's own words lack: {phrase}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn no_machine_can_be_called_mount_or_unmount() {
         let r = super::reserved_names();
