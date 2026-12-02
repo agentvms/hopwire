@@ -54,3 +54,7 @@ On Unix a key file is made mode 0600. Windows has no modes, so the same promise 
 
 The Windows build is exercised off Windows by unit tests (the settings place, paths, the key-file decision, the service files and commands, the console flags) and by
 running `hopwire.exe` under Wine where that works. The real calls (`SetConsoleMode`, the access list, `schtasks.exe`) are checked on a real Windows computer before a release.
+
+Under Wine 10 (on an Arm computer, through box64) `hopwire.exe` pairs with a Linux `hopwire` through a hub on loopback, runs commands there (exit codes come back) and copies files both ways.
+Wine cannot stand in for the key-file check: it rebuilds a file's access list from its Unix mode and never keeps the "protected" mark, so the released program refuses the key file
+there (as it should: it cannot tell the file is safe). That one test was switched off in a throwaway build to run the rest. The console modes and `schtasks.exe` have no Wine stand-in at all.

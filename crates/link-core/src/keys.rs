@@ -170,7 +170,12 @@ impl KeyPair {
                 Err(e) => return Err(e),
             }
         };
-        let result = std::fs::File::open(&tmp)
+        // Windows refuses to flush a handle that was opened for reading only (error 5), so it is opened for writing there.
+        #[cfg(windows)]
+        let synced = std::fs::OpenOptions::new().write(true).open(&tmp);
+        #[cfg(not(windows))]
+        let synced = std::fs::File::open(&tmp);
+        let result = synced
             .and_then(|f| f.sync_all())
             .and_then(|()| std::fs::hard_link(&tmp, path));
         let _ = std::fs::remove_file(&tmp);
