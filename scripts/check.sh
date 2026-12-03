@@ -31,6 +31,9 @@ bash scripts/test-check-tree.sh
 step "secret-scan.sh bites (skipped with a notice when gitleaks and trufflehog are not installed)"
 bash scripts/test-secret-scan.sh
 
+step "install.ps1 tests (the Windows installer: static rules always, the running tests when pwsh is installed: bash scripts/install-pwsh.sh)"
+bash scripts/test-install-ps1.sh
+
 step "shellcheck"
 git ls-files '*.sh' | xargs shellcheck -x
 

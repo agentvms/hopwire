@@ -3,7 +3,7 @@
 # Copyright 2026 Carsten Winsnes
 # Checks that hold for the public tree, in a checkout and in the export alike (the export ships this script):
 #   ips       no IPv4/IPv6 literal outside the allowlist in scripts/check-ips.py (the program names its hub, never an address)
-#   headers   every source file (.rs .sh .py .mjs) starts with the SPDX line and a copyright line of the licensor named in LICENSE.md
+#   headers   every source file (.rs .sh .py .mjs .ps1) starts with the SPDX line and a copyright line of the licensor named in LICENSE.md
 #             (public/LICENSE.md in a checkout); the placeholder licensor (the word written LICENSOR, an underscore and TBD) fails
 #   wording   no README, doc or crate calls the program "open source" (it is source available); the licence text is the one exception
 #   bash scripts/check-tree.sh [ips|headers|wording|all] [--export] [DIR]     default: all, on this tree
@@ -73,7 +73,7 @@ headers() {
             ;;
     esac
     while IFS= read -r f; do
-        case "$f" in *.rs | *.sh | *.py | *.mjs) ;; *) continue ;; esac
+        case "$f" in *.rs | *.sh | *.py | *.mjs | *.ps1) ;; *) continue ;; esac
         head -6 "$root/$f" | grep -q 'SPDX-License-Identifier: FSL-1.1-ALv2' || { echo "$f: no SPDX-License-Identifier: FSL-1.1-ALv2 line"; bad=1; continue; }
         if head -6 "$root/$f" | grep -qF "$PLACEHOLDER"; then
             echo "$f: the header holds the placeholder $PLACEHOLDER"

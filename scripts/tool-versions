@@ -34,3 +34,11 @@ TRUFFLEHOG_SHA256_linux_x86_64="b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a
 TRUFFLEHOG_SHA256_linux_aarch64="017b4f2124199c164579caff85c07839be1c79f6e5908b0f1dd3bccc775c6452"
 TRUFFLEHOG_SHA256_darwin_x86_64="928cb350c72861077e1e05cca1570513418c54ad22a4fd61141f9fc97634c62f"
 TRUFFLEHOG_SHA256_darwin_aarch64="baf7600403c029adcaabbc7efd262c5e26b7c654fb88d7334eb56682aaa2f000"
+
+# PowerShell, to run scripts/test-install-ps1.sh against the Windows installer (install.ps1) on Linux and macOS (scripts/install-pwsh.sh; the tests skip with a notice without it).
+# The checksums are from the release's hashes.sha256 file. To bump: change the version and the four sums.
+PWSH_VERSION="7.4.6"
+PWSH_SHA256_linux_x86_64="6f6015203c47806c5cc444c19d8ed019695e610fbd948154264bf9ca8e157561"
+PWSH_SHA256_linux_aarch64="c0159b03e85f44ae1e7697818a011558da6c813d0aae848bf5ac13bf435d8624"
+PWSH_SHA256_darwin_x86_64="7a18daed105b7cfc80bf8cc00762fe7990105dd23f951cc32ceb744651650e3d"
+PWSH_SHA256_darwin_aarch64="a482d668787ef98c37f0a5a7696107dffdb3dc340c5be3d1c153ec9d239072a8"

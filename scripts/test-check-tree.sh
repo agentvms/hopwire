@@ -38,6 +38,13 @@ bash scripts/check-tree.sh headers "$tmp" >/dev/null || fail "correct headers fa
 echo 'fn main() {}' >"$tmp/crates/link-core/src/nohdr.rs"
 out=$(bash scripts/check-tree.sh headers "$tmp" 2>&1) && fail "a file without a header passed"
 case "$out" in *crates/link-core/src/nohdr.rs*) ;; *) fail "the missing header was not named: $out" ;; esac
+# a PowerShell script is a source file too
+printf '# a script with no header\nWrite-Output 1\n' >"$tmp/crates/link-core/src/x.ps1"
+out=$(bash scripts/check-tree.sh headers "$tmp" 2>&1) && fail "a .ps1 file without a header passed"
+case "$out" in *crates/link-core/src/x.ps1*) ;; *) fail "the .ps1 file without a header was not named: $out" ;; esac
+printf '# SPDX-License-Identifier: FSL-1.1-ALv2\n# Copyright 2026 Example Licensor\nWrite-Output 1\n' >"$tmp/crates/link-core/src/x.ps1"
+bash scripts/check-tree.sh headers "$tmp" >/dev/null 2>&1 && fail "a .ps1 file with a header passed while another file still lacks one"
+rm "$tmp/crates/link-core/src/x.ps1"
 printf '// SPDX-License-Identifier: FSL-1.1-ALv2\n// Copyright 2026 Someone Else\n' >"$tmp/crates/link-core/src/nohdr.rs"
 bash scripts/check-tree.sh headers "$tmp" >/dev/null 2>&1 && fail "a header naming another licensor than LICENSE.md passed"
 printf '// SPDX-License-Identifier: MIT\n// Copyright 2026 Example Licensor\n' >"$tmp/crates/link-core/src/nohdr.rs"
