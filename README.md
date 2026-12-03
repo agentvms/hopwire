@@ -30,7 +30,7 @@ Download the archive for your computer from the Releases page of this repository
 | `aarch64-apple-darwin` | a Mac with Apple silicon |
 
 The programs are single static files; there is nothing else to install. The Mac builds are not signed yet: the first time, right-click the program and choose Open (or run
-`xattr -d com.apple.quarantine hopwire`). To mount a folder on Linux you need FUSE (`sudo apt install fuse3`); on a Mac nothing is needed.
+`xattr -d com.apple.quarantine hopwire`). To mount a folder on Linux you need FUSE (`sudo apt install fuse3`); on a Mac and on Windows nothing is needed (on Windows the folder opens as a drive letter through the system's own WebDAV client, with limits: `docs/windows.md`).
 
 `link-hub` is a program for a server, so its archives are for the three Linux targets only; there is no Mac build of it.
 

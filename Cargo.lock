@@ -253,7 +253,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "avr"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "clap",
  "futures-util",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "hopwire"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "avr",
  "tokio",
@@ -1145,7 +1145,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "link-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "bytes",
  "curve25519-dalek",
@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "link-files"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "bytes",
  "ignore",
@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "link-host"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "link-core",
  "link-files",
@@ -1195,7 +1195,7 @@ dependencies = [
 
 [[package]]
 name = "link-hub"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "clap",
  "futures-util",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "link-mount"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "bytes",
  "fuser",
@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "link-remote"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "futures-util",
  "libc",
@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "link-stun"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "clap",
  "link-core",

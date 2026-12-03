@@ -16,13 +16,8 @@ pub mod credential;
 pub mod fingerprint;
 pub mod keys;
 pub mod live;
-#[cfg(unix)]
 pub mod macmount;
-#[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the Mac only says it is not there yet
-pub mod mount;
-#[cfg(not(unix))]
-#[path = "nomount.rs"]
 pub mod mount;
 pub mod pair;
 mod pairwords;
@@ -36,8 +31,10 @@ pub mod said;
 pub mod service;
 mod sig;
 pub mod store;
+pub mod toolrun;
 pub mod ui;
 pub mod view;
+pub mod winmount;
 pub mod winservice;
 pub mod wizard;
 

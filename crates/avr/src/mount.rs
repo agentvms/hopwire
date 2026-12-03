@@ -14,21 +14,26 @@
 //! fail within 10 seconds ("Transport endpoint is not connected"), the listing stays, and `avr mount` says
 //! "cloud machine stopped; reconnects by itself". Nothing has to be mounted again when it is back. When this
 //! computer sleeps, the connection is found dead within about 30 seconds of waking and made again by itself.
+//!
+//! On Windows the folder is a drive letter: the same loopback server is opened with the system's own WebDAV client (`net use`, see `winmount.rs`),
+//! and `avr unmount` asks the background process to close it with a file (`mount.close`) instead of a signal. A process that keeps a folder open
+//! holds `mount.lock` open without sharing it, which is how another process sees it is still there.
 
 use std::io::BufRead;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use link_core::msg::MsgStream;
 use link_core::{KeyPair, LinkState};
 use link_files::proto::{Reply, Request, MACHINE_CHANNEL};
-use tokio::signal::unix::{signal, SignalKind};
 
 use crate::app::Target;
 use crate::provider::{self, provider};
-use crate::{macmount, remote, store};
+use crate::toolrun::scratch;
+use crate::{macmount, remote, store, winmount};
 
 /// The file system type the kernel lists for our mounts (`fuse.` + the subtype).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -108,19 +113,15 @@ pub fn current_mounts(entries: &[store::Entry]) -> Vec<Mounted> {
                 .filter_map(|e| mac_mounted(&text, e))
                 .collect()
         }
+        Ok(Platform::Win(h)) => {
+            let text = winmount::list(&*h).unwrap_or_default();
+            entries
+                .iter()
+                .filter_map(|e| win_mounted(&text, e))
+                .collect()
+        }
         Err(_) => Vec::new(),
     }
-}
-
-/// A file for what one tool says, private to this call.
-fn scratch(tag: &str) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static N: AtomicU64 = AtomicU64::new(0);
-    std::env::temp_dir().join(format!(
-        "avr-{tag}-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ))
 }
 
 /// The mount of this machine's folder on a Mac: the port and the place the background process wrote down, found in the system's list.
@@ -137,6 +138,20 @@ fn mac_mounted(text: &str, e: &store::Entry) -> Option<Mounted> {
     );
     macmount::is_open(text, port, &point).then(|| Mounted {
         point,
+        id: e.id.clone(),
+    })
+}
+
+/// The mount of this computer's folder on Windows: the port and the drive letter the background process wrote down, found in `net use`.
+fn win_mounted(text: &str, e: &store::Entry) -> Option<Mounted> {
+    let port: u16 = std::fs::read_to_string(port_file(e))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let letter = winmount::parse_letter(&std::fs::read_to_string(point_file(e)).ok()?).ok()?;
+    winmount::is_open(text, port, letter).then(|| Mounted {
+        point: PathBuf::from(format!("{letter}:")),
         id: e.id.clone(),
     })
 }
@@ -164,16 +179,19 @@ fn folder_word(name: &str) -> String {
 }
 
 /// Where the folder opens when no place is given: `~/cloud-<name>`.
+#[cfg(unix)]
 pub fn default_point(home: &Path, name: &str) -> PathBuf {
     home.join(format!("cloud-{}", folder_word(name)))
 }
 
+#[cfg(unix)]
 fn same_or_inside(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(b)
 }
 
 /// May the folder open at `point`? Never inside a folder this computer shares with a cloud machine (the two would feed
 /// each other), never around one, never the provider's own folder, and only on a folder that is empty (or not there yet).
+#[cfg(unix)]
 pub fn check_point(point: &Path, home: &Path, shared: &[PathBuf]) -> Result<(), String> {
     let lower = |p: &Path| p.to_string_lossy().to_lowercase();
     let real_home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
@@ -207,6 +225,7 @@ pub fn check_point(point: &Path, home: &Path, shared: &[PathBuf]) -> Result<(), 
 
 /// The place for the mount, made absolute and (when it exists) canonical. The last part is created if missing; the flag
 /// says whether it was made here (and so may be removed again if the folder does not open).
+#[cfg(unix)]
 fn prepare_point(
     arg: Option<&Path>,
     home: &Path,
@@ -249,11 +268,11 @@ fn prepare_point(
 
 // ---- what this computer needs ----
 
-/// What `avr mount` and `avr unmount` say on a system that is neither Linux nor a Mac.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// What `avr mount` and `avr unmount` say on a system that is not Linux, a Mac or Windows.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn not_here() -> String {
     format!(
-        "{bin} mount works on Linux and on a Mac only. Your shared folder keeps working as before.",
+        "{bin} mount works on Linux, on a Mac and on Windows only. Your shared folder keeps working as before.",
         bin = crate::provider::bin()
     )
 }
@@ -265,7 +284,12 @@ enum Platform {
     #[cfg(target_os = "linux")]
     Fuse,
     /// A Mac: link-mount's WebDAV server on the loopback, opened with the system's own `mount_webdav`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    // elsewhere only the tests play a Mac
     Mac(macmount::Tools),
+    /// Windows: the same server, opened as a drive letter with the system's own WebDAV client (`net use`).
+    #[cfg_attr(not(windows), allow(dead_code))] // elsewhere only the tests play Windows
+    Win(winmount::Handle),
 }
 
 /// What this computer opens a folder with, or why it cannot.
@@ -276,6 +300,11 @@ fn platform() -> Result<Platform, String> {
         if let Some(dir) = std::env::var_os("AVR_MAC_TOOLS_DIR") {
             return Ok(Platform::Mac(macmount::Tools::from_dir(Path::new(&dir))));
         }
+        if let Some(dir) = std::env::var_os("AVR_WIN_TOOLS_DIR") {
+            return Ok(Platform::Win(Arc::new(winmount::Tools::from_dir(
+                Path::new(&dir),
+            ))));
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -285,7 +314,11 @@ fn platform() -> Result<Platform, String> {
     {
         Ok(Platform::Mac(macmount::Tools::system()))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        Ok(Platform::Win(Arc::new(winmount::Tools::system())))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         Err(not_here())
     }
@@ -296,6 +329,9 @@ pub fn missing_pieces() -> Option<String> {
     match platform() {
         Err(e) => Some(e),
         Ok(Platform::Mac(t)) => t.missing(),
+        Ok(Platform::Win(h)) => {
+            (h.webclient() == winmount::WebClient::Missing).then(winmount::missing_words)
+        }
         #[cfg(target_os = "linux")]
         Ok(Platform::Fuse) => {
             let usable = std::fs::OpenOptions::new()
@@ -341,6 +377,16 @@ fn port_file(entry: &store::Entry) -> PathBuf {
 
 fn point_file(entry: &store::Entry) -> PathBuf {
     entry.dir.join("mount.point")
+}
+
+/// Windows: held open (shared with no one) by the background process while it keeps the folder open.
+fn lock_file(entry: &store::Entry) -> PathBuf {
+    entry.dir.join("mount.lock")
+}
+
+/// Windows: `avr unmount` makes this file to ask the background process to close the folder (a signal cannot be sent to it there).
+fn close_file(entry: &store::Entry) -> PathBuf {
+    entry.dir.join("mount.close")
 }
 
 fn log_file(entry: &store::Entry) -> PathBuf {
@@ -400,11 +446,7 @@ pub async fn start(a: StartArgs<'_>) -> Result<u8, String> {
         );
         return Ok(0);
     }
-    let shared: Vec<PathBuf> = store::load_all(a.root)
-        .into_iter()
-        .filter_map(|e| e.cfg.folder)
-        .collect();
-    let (point, made) = prepare_point(a.dir_arg.as_deref(), a.home, &a.entry.name, &shared)?;
+    let (point, made) = choose_place(&a)?;
     // wake it first (like `avr wait`), so a stopped cloud machine does not make the folder fail to open
     if let Some(wake) = &a.wake {
         let say = |l: &str| eprintln!("{l}");
@@ -422,16 +464,18 @@ pub async fn start(a: StartArgs<'_>) -> Result<u8, String> {
             return Err(f.why);
         }
     }
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode_0600()
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let log = opts
         .open(log_file(a.entry))
         .map_err(|e| format!("{}: {e}", log_file(a.entry).display()))?;
-    use std::os::unix::process::CommandExt;
-    let mut child = Command::new(a.exe)
-        .arg("--config-dir")
+    let mut cmd = Command::new(a.exe);
+    cmd.arg("--config-dir")
         .arg(a.root)
         .arg("mount")
         .arg(&a.entry.name)
@@ -439,8 +483,21 @@ pub async fn start(a: StartArgs<'_>) -> Result<u8, String> {
         .arg("--serve")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::from(log))
-        .process_group(0) // its own group: Ctrl-C here, or closing this window, does not close the folder
+        .stderr(Stdio::from(log));
+    // its own group: Ctrl-C here, or closing this window, does not close the folder
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("cannot start the background process: {e}"))?;
     let stdout = child
@@ -469,6 +526,11 @@ pub async fn start(a: StartArgs<'_>) -> Result<u8, String> {
             match link_remote::connect::far_end() {
                 Some(name) => println!("The folder {name} shares is open at {}", point.display()),
                 None => println!("The cloud machine's folder is open at {}", point.display()),
+            }
+            if matches!(platform(), Ok(Platform::Win(_))) {
+                for l in winmount::limits_words() {
+                    println!("{l}");
+                }
             }
             println!(
                 "Files are fetched when you open them. Close it with: {bin} unmount {}",
@@ -503,13 +565,28 @@ pub async fn start(a: StartArgs<'_>) -> Result<u8, String> {
     }
 }
 
-trait Mode0600 {
-    fn mode_0600(&mut self) -> &mut Self;
-}
-impl Mode0600 for std::fs::OpenOptions {
-    fn mode_0600(&mut self) -> &mut Self {
-        use std::os::unix::fs::OpenOptionsExt;
-        self.mode(0o600)
+/// Where the folder opens, and whether the place was made here: a folder on Linux and on a Mac, a drive letter on Windows (the one asked for, or the first free one).
+fn choose_place(a: &StartArgs<'_>) -> Result<(PathBuf, bool), String> {
+    if let Platform::Win(h) = platform()? {
+        let asked = a
+            .dir_arg
+            .as_deref()
+            .map(|p| winmount::parse_letter(&p.to_string_lossy()))
+            .transpose()?;
+        let letter = winmount::choose(&*h, asked)?;
+        return Ok((PathBuf::from(format!("{letter}:")), false));
+    }
+    #[cfg(unix)]
+    {
+        let shared: Vec<PathBuf> = store::load_all(a.root)
+            .into_iter()
+            .filter_map(|e| e.cfg.folder)
+            .collect();
+        prepare_point(a.dir_arg.as_deref(), a.home, &a.entry.name, &shared)
+    }
+    #[cfg(not(unix))]
+    {
+        Err("this computer has no place to open a folder at".into())
     }
 }
 
@@ -522,6 +599,37 @@ impl Drop for Files {
             let _ = std::fs::remove_file(f);
         }
     }
+}
+
+/// The right to serve a machine's folder, and the files that say so. Fields drop in order: the lock is let go first, so its file can then be removed.
+struct Claim<L> {
+    _lock: L,
+    _files: Files,
+}
+
+/// Become the one process serving this machine's folder: take `hold` (on Windows the lock) FIRST, and only then touch what other processes read (the pid,
+/// the port, the place, the status) or register it for removal. A second process that loses is refused before it has changed or will delete anything
+/// of the first one's.
+fn claim<L>(
+    entry: &store::Entry,
+    hold: impl FnOnce(&store::Entry) -> Result<L, String>,
+) -> Result<Claim<L>, String> {
+    let lock = hold(entry)?;
+    let _ = std::fs::write(pid_file(entry), format!("{}\n", std::process::id()));
+    // gone on every way out
+    let files = Files(vec![
+        pid_file(entry),
+        status_file(entry),
+        port_file(entry),
+        point_file(entry),
+        close_file(entry),
+        lock_file(entry),
+    ]);
+    let _ = std::fs::remove_file(close_file(entry)); // a request from before is not this folder's
+    Ok(Claim {
+        _lock: lock,
+        _files: files,
+    })
 }
 
 fn say_state(entry: &store::Entry, words: &str) {
@@ -553,12 +661,12 @@ fn state_words(s: &LinkState) -> String {
     }
 }
 
-/// The folder, open: what is kept until the process ends. On a Mac it holds the loopback server (dropped last, so nothing listens
+/// The folder, open: what is kept until the process ends. On a Mac and on Windows it holds the loopback server (dropped last, so nothing listens
 /// after the folder is closed).
 enum Opened {
     #[cfg(target_os = "linux")]
     Fuse(tokio::task::JoinHandle<()>),
-    Mac {
+    Dav {
         _listener: link_mount::webdav::Listener,
         watch: tokio::task::JoinHandle<()>,
     },
@@ -572,7 +680,7 @@ impl Opened {
             Opened::Fuse(h) => {
                 let _ = h.await;
             }
-            Opened::Mac { watch, .. } => {
+            Opened::Dav { watch, .. } => {
                 let _ = watch.await;
             }
         }
@@ -584,7 +692,7 @@ impl Drop for Opened {
         match self {
             #[cfg(target_os = "linux")]
             Opened::Fuse(_) => {}
-            Opened::Mac { watch, .. } => watch.abort(),
+            Opened::Dav { watch, .. } => watch.abort(),
         }
     }
 }
@@ -619,55 +727,237 @@ async fn attach(
             })))
         }
         Platform::Mac(tools) => {
-            let listener = link_mount::webdav::serve_vfs(vfs.clone())
-                .await
-                .map_err(|e| format!("cannot start the local server for the folder: {e}"))?;
-            let port = listener.addr().port();
-            let url = listener.url(); // holds a secret: handed to mount_webdav and nowhere else
-            let (t, p, name, tmp) = (
-                tools.clone(),
-                point.to_path_buf(),
-                entry.name.clone(),
-                scratch("mount"),
-            );
-            let done = blocking(move || macmount::mount_webdav(&t, &url, &p, &name, &tmp)).await?;
-            done?; // on a failure the listener goes with this return: nothing is left listening
-            let _ = std::fs::write(port_file(entry), format!("{port}\n"));
-            let _ = std::fs::write(point_file(entry), format!("{}\n", point.display()));
-            let (t, p) = (tools.clone(), point.to_path_buf());
-            let up = blocking({
-                let t = t.clone();
-                let p = p.clone();
-                move || macmount::open_now(&t, &scratch("list"), port, &p)
-            })
-            .await?;
-            if up != Some(true) {
-                // mount_webdav said yes but the system does not list the folder: take back what may have been made
-                let (t, p, tmp) = (tools.clone(), point.to_path_buf(), scratch("umount"));
-                let _ = blocking(move || macmount::umount(&t, &p, true, &tmp)).await;
-                return Err("macOS did not open the folder".into());
-            }
-            // someone else closing it (Finder's eject) ends the process; found by looking now and then
-            let watch = tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    let (t, p) = (t.clone(), p.clone());
-                    let open = tokio::task::spawn_blocking(move || {
-                        macmount::open_now(&t, &scratch("list"), port, &p)
-                    })
-                    .await;
-                    // a list that could not be had is not an eject: only a list without the folder is
-                    if matches!(open, Ok(Some(false))) {
-                        break;
-                    }
-                }
-            });
-            Ok(Opened::Mac {
-                _listener: listener,
-                watch,
-            })
+            let (t, p, name) = (tools.clone(), point.to_path_buf(), entry.name.clone());
+            attach_dav(
+                vfs,
+                entry,
+                point,
+                Dav {
+                    mount: Box::new({
+                        let (t, p) = (t.clone(), p.clone());
+                        move |url| macmount::mount_webdav(&t, &url, &p, &name, &scratch("mount"))
+                    }),
+                    open_now: Arc::new({
+                        let (t, p) = (t.clone(), p.clone());
+                        move |port| macmount::open_now(&t, &scratch("list"), port, &p)
+                    }),
+                    force_close: Box::new(move || {
+                        let _ = macmount::umount(&t, &p, true, &scratch("umount"));
+                    }),
+                    not_opened: "macOS did not open the folder",
+                },
+            )
+            .await
+        }
+        Platform::Win(h) => {
+            let letter = win_letter(point)?;
+            attach_dav(
+                vfs,
+                entry,
+                point,
+                Dav {
+                    mount: Box::new({
+                        let h = h.clone();
+                        move |url| winmount::mount(&*h, &url, letter)
+                    }),
+                    open_now: Arc::new({
+                        let h = h.clone();
+                        move |port| winmount::open_now(&*h, port, letter)
+                    }),
+                    force_close: Box::new({
+                        let h = h.clone();
+                        move || {
+                            let _ = winmount::unmount(&*h, letter, true);
+                        }
+                    }),
+                    not_opened: "Windows did not open the folder",
+                },
+            )
+            .await
         }
     }
+}
+
+/// What a system's own WebDAV client needs to open and close the folder of the loopback server.
+struct Dav {
+    /// Open this address (it holds the server's secret: it goes to the client and nowhere else).
+    mount: Box<dyn FnOnce(String) -> Result<(), String> + Send>,
+    /// Is the folder of the server on this port open now? `None`: the system could not be asked.
+    open_now: Arc<dyn Fn(u16) -> Option<bool> + Send + Sync>,
+    /// Take back what may have been made, even with files open in it.
+    force_close: Box<dyn FnOnce() + Send>,
+    /// Said when the client answered yes and the system does not list the folder.
+    not_opened: &'static str,
+}
+
+/// The loopback server, then the system's client on its address. Nothing is left listening when the folder does not open.
+async fn attach_dav(
+    vfs: &link_mount::vfs::Vfs,
+    entry: &store::Entry,
+    point: &Path,
+    dav: Dav,
+) -> Result<Opened, String> {
+    let listener = link_mount::webdav::serve_vfs(vfs.clone())
+        .await
+        .map_err(|e| format!("cannot start the local server for the folder: {e}"))?;
+    let port = listener.addr().port();
+    let url = listener.url(); // holds a secret: handed to the client and nowhere else
+    let Dav {
+        mount,
+        open_now,
+        force_close,
+        not_opened,
+    } = dav;
+    blocking(move || mount(url)).await??; // on a failure the listener goes with this return
+    let _ = std::fs::write(port_file(entry), format!("{port}\n"));
+    let _ = std::fs::write(point_file(entry), format!("{}\n", point.display()));
+    let up = blocking({
+        let open_now = open_now.clone();
+        move || open_now(port)
+    })
+    .await?;
+    if up != Some(true) {
+        // the client said yes but the system does not list the folder: take back what may have been made
+        let _ = blocking(force_close).await;
+        return Err(not_opened.into());
+    }
+    // someone else closing it (Finder's eject, `net use /delete`) ends the process; found by looking now and then
+    let watch = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let open_now = open_now.clone();
+            let open = tokio::task::spawn_blocking(move || open_now(port)).await;
+            // a list that could not be had is not an eject: only a list without the folder is
+            if matches!(open, Ok(Some(false))) {
+                break;
+            }
+        }
+    });
+    Ok(Opened::Dav {
+        _listener: listener,
+        watch,
+    })
+}
+
+/// The drive letter of a Windows mount point (`Z:`).
+fn win_letter(point: &Path) -> Result<char, String> {
+    winmount::parse_letter(&point.to_string_lossy())
+}
+
+/// What asks the background process to close the folder or to carry on.
+#[derive(Debug, PartialEq, Eq)]
+enum Stop {
+    /// `avr unmount` (or Ctrl-C): send what is unsent, then close.
+    Close,
+    /// The terminal that started it was closed: the folder stays open.
+    Hangup,
+}
+
+/// The signals the background process listens to (Unix).
+#[cfg(unix)]
+struct Stops {
+    term: tokio::signal::unix::Signal,
+    int: tokio::signal::unix::Signal,
+    hup: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl Stops {
+    fn new(_entry: &store::Entry) -> Result<Stops, String> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Stops {
+            term: signal(SignalKind::terminate()).map_err(|e| e.to_string())?,
+            int: signal(SignalKind::interrupt()).map_err(|e| e.to_string())?,
+            hup: signal(SignalKind::hangup()).map_err(|e| e.to_string())?,
+        })
+    }
+
+    async fn next(&mut self) -> Stop {
+        tokio::select! {
+            _ = self.term.recv() => Stop::Close,
+            _ = self.int.recv() => Stop::Close,
+            _ = self.hup.recv() => Stop::Hangup,
+        }
+    }
+}
+
+/// Ctrl-C, and the file `avr unmount` makes (Windows has no signal to send to a process with no console).
+#[cfg(windows)]
+struct Stops {
+    // a process with no console may not get these two; the file is the way that always works
+    ctrl_c: Option<tokio::signal::windows::CtrlC>,
+    ctrl_break: Option<tokio::signal::windows::CtrlBreak>,
+    tick: tokio::time::Interval,
+    close: PathBuf,
+}
+
+#[cfg(windows)]
+impl Stops {
+    fn new(entry: &store::Entry) -> Result<Stops, String> {
+        Ok(Stops {
+            ctrl_c: tokio::signal::windows::ctrl_c().ok(),
+            ctrl_break: tokio::signal::windows::ctrl_break().ok(),
+            tick: tokio::time::interval(Duration::from_millis(250)),
+            close: close_file(entry),
+        })
+    }
+
+    async fn next(&mut self) -> Stop {
+        loop {
+            tokio::select! {
+                _ = ctrl_c_or_wait(&mut self.ctrl_c) => return Stop::Close,
+                _ = ctrl_break_or_wait(&mut self.ctrl_break) => return Stop::Close,
+                _ = self.tick.tick() => {
+                    // taking the file away is how the request is seen once
+                    if std::fs::remove_file(&self.close).is_ok() {
+                        return Stop::Close;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Wait for Ctrl-C, or for ever when this process could not ask for it.
+#[cfg(windows)]
+async fn ctrl_c_or_wait(h: &mut Option<tokio::signal::windows::CtrlC>) {
+    match h {
+        Some(h) => {
+            h.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Wait for Ctrl-Break, or for ever when this process could not ask for it.
+#[cfg(windows)]
+async fn ctrl_break_or_wait(h: &mut Option<tokio::signal::windows::CtrlBreak>) {
+    match h {
+        Some(h) => {
+            h.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Windows: keep `mount.lock` open, shared with no one, for as long as the folder is open.
+#[cfg(windows)]
+fn hold_lock(entry: &store::Entry) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(lock_file(entry))
+        .map_err(|e| format!("{}: {e}", lock_file(entry).display()))
+}
+
+/// Windows: is a process keeping this machine's folder open (is its lock held)?
+#[cfg(windows)]
+fn lock_held(entry: &store::Entry) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    matches!(std::fs::File::open(lock_file(entry)), Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
 }
 
 /// The background process (`avr mount <machine> <dir> --serve`): open the folder and keep it open until it is
@@ -681,14 +971,10 @@ pub async fn serve(
 ) -> Result<u8, String> {
     use link_mount::vfs::{Config, Vfs};
     let platform = platform()?;
-    let _ = std::fs::write(pid_file(entry), format!("{}\n", std::process::id()));
-    // gone on every way out
-    let _files = Files(vec![
-        pid_file(entry),
-        status_file(entry),
-        port_file(entry),
-        point_file(entry),
-    ]);
+    #[cfg(windows)]
+    let _claim = claim(entry, hold_lock)?;
+    #[cfg(not(windows))]
+    let _claim = claim(entry, |_| Ok(()))?;
     let conn = remote::Conn::dial_with(key, to, &entry.dir, |c| {
         c.pool_size = 2;
         c.unavailable_pause = Duration::from_secs(5 * 60);
@@ -723,17 +1009,14 @@ pub async fn serve(
     }
     // from here on messages go to the log (stdout may be gone)
     let mut state = conn.client.watch_state();
-    let (mut term, mut int, mut hup) = (
-        signal(SignalKind::terminate()).map_err(|e| e.to_string())?,
-        signal(SignalKind::interrupt()).map_err(|e| e.to_string())?,
-        signal(SignalKind::hangup()).map_err(|e| e.to_string())?,
-    );
+    let mut stops = Stops::new(entry)?;
     let mut last = state_words(&LinkState::Online);
     loop {
         tokio::select! {
-            _ = term.recv() => { if close_ours(&platform, &vfs, entry, point, &state.borrow()).await { break } }
-            _ = int.recv() => { if close_ours(&platform, &vfs, entry, point, &state.borrow()).await { break } }
-            _ = hup.recv() => {} // closing a terminal does not close the folder
+            stop = stops.next() => {
+                // closing a terminal does not close the folder
+                if stop == Stop::Close && close_ours(&platform, &vfs, entry, point, &state.borrow()).await { break }
+            }
             _ = opened.ended() => break, // someone else unmounted it
             changed = state.changed() => {
                 if changed.is_err() { break }
@@ -759,12 +1042,11 @@ pub async fn serve(
         eprintln!("{left} changed file(s) not sent yet; trying again");
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-            _ = term.recv() => break,
-            _ = int.recv() => break,
+            stop = stops.next() => if stop == Stop::Close { break },
         }
     }
     conn.finish().await;
-    drop(opened); // on a Mac the loopback server stops here, after the last change was sent
+    drop(opened); // on a Mac and on Windows the loopback server stops here, after the last change was sent
     Ok(0)
 }
 
@@ -854,6 +1136,24 @@ async fn close_ours(
                 Err(e) => refuse(e),
             }
         }
+        Platform::Win(h) => {
+            let h = h.clone();
+            let port = std::fs::read_to_string(port_file(entry))
+                .ok()
+                .and_then(|t| t.trim().parse::<u16>().ok());
+            let closed = match (win_letter(point), port) {
+                (Ok(letter), Some(port)) => {
+                    blocking(move || winmount::unmount_ours(&*h, letter, port, false))
+                        .await
+                        .and_then(|r| r)
+                }
+                _ => Err("cannot tell which drive is this folder's".into()),
+            };
+            match closed {
+                Ok(()) => true,
+                Err(e) => refuse(e), // says by itself when files are open in it
+            }
+        }
     }
 }
 
@@ -913,10 +1213,7 @@ pub async fn unmount(root: &Path, what: Option<&str>, discard: bool) -> Result<u
         Some(w) => {
             let by_machine = store::find(&all, w).ok().map(|e| e.id.clone());
             // a dead mount cannot be resolved (ENOTCONN): then the path as typed has to match
-            let by_path = Path::new(w)
-                .canonicalize()
-                .ok()
-                .or_else(|| Some(PathBuf::from(w)));
+            let by_path = Some(typed_point(w));
             mounts
                 .iter()
                 .filter(|m| {
@@ -950,7 +1247,18 @@ pub async fn unmount(root: &Path, what: Option<&str>, discard: bool) -> Result<u
     }
 }
 
+/// The place typed to `avr unmount`: where it leads when that can be told; on Windows a drive letter (`z`, `Z:`).
+fn typed_point(w: &str) -> PathBuf {
+    if let (Ok(Platform::Win(_)), Ok(l)) = (platform(), winmount::parse_letter(w)) {
+        return PathBuf::from(format!("{l}:"));
+    }
+    Path::new(w)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(w))
+}
+
 /// The background process behind a mount, if it is there: the pid file names it, and its command line must be ours for this folder.
+#[cfg(unix)]
 fn live_process(entry: &store::Entry, point: &Path) -> Option<i32> {
     let pid: i32 = std::fs::read_to_string(pid_file(entry))
         .ok()?
@@ -975,6 +1283,31 @@ fn live_process(entry: &store::Entry, point: &Path) -> Option<i32> {
             .any(|a| a == s || a.windows(s.len()).any(|w| w == s))
     };
     (has(b"--serve") && has(b"mount") && has(point.as_os_str().as_encoded_bytes())).then_some(pid)
+}
+
+/// The background process behind a mount, if it is there: it holds `mount.lock` (Windows lets no one else open a file held that way).
+#[cfg(windows)]
+fn live_process(entry: &store::Entry, _point: &Path) -> Option<i32> {
+    lock_held(entry).then(|| {
+        std::fs::read_to_string(pid_file(entry))
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// What the settings folder keeps of a mount whose process is gone.
+fn forget(entry: &store::Entry) {
+    for f in [
+        pid_file(entry),
+        port_file(entry),
+        point_file(entry),
+        status_file(entry),
+        close_file(entry),
+        lock_file(entry),
+    ] {
+        let _ = std::fs::remove_file(f);
+    }
 }
 
 async fn close(all: &[store::Entry], m: &Mounted, discard: bool) -> Result<u8, String> {
@@ -1015,14 +1348,18 @@ async fn close(all: &[store::Entry], m: &Mounted, discard: bool) -> Result<u8, S
                     blocking(move || macmount::umount(&tools, &p, true, &tmp))
                         .await?
                         .map_err(|e| format!("could not close {}: {e}", m.point.display()))?;
-                    for f in [
-                        pid_file(entry),
-                        port_file(entry),
-                        point_file(entry),
-                        status_file(entry),
-                    ] {
-                        let _ = std::fs::remove_file(f);
-                    }
+                    forget(entry);
+                }
+                Platform::Win(h) => {
+                    let letter = win_letter(&m.point)?;
+                    let port = std::fs::read_to_string(port_file(entry))
+                        .ok()
+                        .and_then(|t| t.trim().parse::<u16>().ok())
+                        .ok_or("cannot tell which drive is this folder's")?;
+                    blocking(move || winmount::unmount_ours(&*h, letter, port, true))
+                        .await?
+                        .map_err(|e| format!("could not close {}: {e}", m.point.display()))?;
+                    forget(entry);
                 }
             }
             println!(
@@ -1040,9 +1377,21 @@ async fn close(all: &[store::Entry], m: &Mounted, discard: bool) -> Result<u8, S
             } else {
                 let _ = std::fs::remove_file(discard_file(entry));
             }
-            // SAFETY: a plain signal to the process whose command line was just checked to be this folder's mount.
-            if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
-                return Err("cannot ask the process that keeps the folder open to close it".into());
+            #[cfg(unix)]
+            {
+                // SAFETY: a plain signal to the process whose command line was just checked to be this folder's mount.
+                if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+                    return Err(
+                        "cannot ask the process that keeps the folder open to close it".into(),
+                    );
+                }
+            }
+            #[cfg(windows)]
+            {
+                // the process holding the lock of this folder looks for this file
+                let _ = pid;
+                std::fs::write(close_file(entry), "")
+                    .map_err(|e| format!("{}: {e}", close_file(entry).display()))?;
             }
         }
     }
@@ -1081,9 +1430,61 @@ async fn close(all: &[store::Entry], m: &Mounted, discard: bool) -> Result<u8, S
     Ok(0)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    fn claim_entry(name: &str) -> store::Entry {
+        let dir = std::env::temp_dir().join(format!("avr-claim-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        store::Entry {
+            id: format!("id-{name}"),
+            name: name.into(),
+            dir,
+            cfg: Default::default(),
+        }
+    }
+
+    /// A second process that does not get the lock changes nothing of the first one's, and nothing of it is removed when the second one ends.
+    #[test]
+    fn a_process_that_does_not_get_the_lock_leaves_the_first_ones_files_alone() {
+        let e = claim_entry("second");
+        let theirs = [
+            (pid_file(&e), "4242\n"),
+            (port_file(&e), "50123\n"),
+            (point_file(&e), "Z:\n"),
+            (status_file(&e), "connected\n"),
+            (close_file(&e), "asked\n"),
+        ];
+        for (f, text) in &theirs {
+            std::fs::write(f, text).unwrap();
+        }
+        let refused = claim::<()>(&e, |_| Err("mount.lock: in use by another process".into()));
+        assert!(refused.is_err());
+        drop(refused);
+        for (f, text) in &theirs {
+            assert_eq!(
+                &std::fs::read_to_string(f).unwrap(),
+                text,
+                "{}",
+                f.display()
+            );
+        }
+        // the one that gets it writes its pid and, when it ends, takes its files away
+        let got = claim(&e, |_| Ok(())).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(pid_file(&e)).unwrap(),
+            format!("{}\n", std::process::id())
+        );
+        assert!(
+            !close_file(&e).exists(),
+            "a request from before is not this folder's"
+        );
+        drop(got);
+        assert!(!pid_file(&e).exists() && !port_file(&e).exists());
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
 
     #[test]
     fn mountinfo_lists_only_our_mounts_and_decodes_spaces() {

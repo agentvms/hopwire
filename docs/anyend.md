@@ -14,7 +14,7 @@ Two computers are paired (`<bin> pair`). Nothing else works until the owner of a
 
 And toward a peer, always allowed once paired (the far end decides what it lets through):
 
-    <bin> mount <peer> [<folder>]      # open the folder the peer shares (default ~/from-<peer>); <bin> unmount <peer> closes it
+    <bin> mount <peer> [<folder>]      # open the folder the peer shares (default ~/from-<peer>; on Windows a drive letter, the first free one); <bin> unmount <peer> closes it
     <bin> shell <peer>   <bin> run <peer> -- <command>   <bin> cp <peer>:path . / <bin> cp file <peer>:
     <bin> forward -m <peer> <port>     <bin> expose -m <peer> <port>
 

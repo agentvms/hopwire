@@ -13,7 +13,10 @@
 //!   original name and the machine's version is kept next to it under a conflict name.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -256,6 +259,37 @@ impl State {
             }
         }
     }
+}
+
+/// Read from `offset` of an open file (the file's own position is not what is read from).
+fn read_at(f: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    return f.read_at(buf, offset);
+    #[cfg(windows)]
+    return f.seek_read(buf, offset);
+}
+
+/// Write all of `data` at `offset` of an open file.
+#[cfg(unix)]
+fn write_all_at(f: &std::fs::File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    f.write_all_at(data, offset)
+}
+
+/// Write all of `data` at `offset` of an open file.
+#[cfg(windows)]
+fn write_all_at(f: &std::fs::File, mut data: &[u8], mut offset: u64) -> std::io::Result<()> {
+    while !data.is_empty() {
+        match f.seek_write(data, offset) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                data = &data[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn journal_file(cache_dir: &Path) -> PathBuf {
@@ -798,9 +832,7 @@ impl Vfs {
             let mut buf = vec![0u8; size];
             let mut got = 0;
             while got < size {
-                let n = f
-                    .read_at(&mut buf[got..], offset + got as u64)
-                    .map_err(cache_err)?;
+                let n = read_at(&f, &mut buf[got..], offset + got as u64).map_err(cache_err)?;
                 if n == 0 {
                     break;
                 }
@@ -843,7 +875,7 @@ impl Vfs {
                 .write(true)
                 .open(&p)
                 .map_err(cache_err)?;
-            f.write_all_at(&d, o).map_err(cache_err)?;
+            write_all_at(&f, &d, o).map_err(cache_err)?;
             Ok::<u64, VfsError>(f.metadata().map_err(cache_err)?.len())
         })
         .await

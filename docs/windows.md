@@ -2,7 +2,7 @@
 
 Windows is a computer you work from: `hopwire.exe` pairs with other computers (Linux, Mac, Raspberry Pi) and opens a shell on them, runs a command on them and
 copies files both ways. It is also a computer others can reach: a paired computer whose owner here ran `allow <peer> shell` can open a shell on it, run commands and copy
-files, and a folder shared from it can be mounted by a Mac or Linux peer (below). Mounting a peer's folder on Windows is not there yet.
+files, and a folder shared from it can be mounted by a Mac, Linux or Windows peer (below). Windows can also open a paired computer's shared folder as a drive letter (`mount`, below).
 
 Nothing is published for Windows yet. The program is built (`bash scripts/cross-build.sh x86_64-pc-windows-gnu`, target `x86_64-pc-windows-gnu`, with zig)
 so the checks cover it, and `scripts/release-bins` marks it `:build`: it is built, not packed into a release. Every pull request is also linted for it
@@ -18,7 +18,7 @@ so the checks cover it, and `scripts/release-bins` marks it `:build`: it is buil
 | sharing a folder with a peer, allowing a peer ports | yes |
 | the background service | yes: a Task Scheduler task at logon (below) |
 | allowing a peer a shell, commands and copies into this computer | yes: `allow <peer> shell`, at a terminal, as on every system (below) |
-| `mount` | no: it says so (Linux and Mac only) |
+| `mount`, `unmount` | yes: a drive letter, through Windows' own WebDAV client (below), with limits |
 
 ## Windows as the far end
 
@@ -62,6 +62,24 @@ Also hidden on every system now, beside the Unix and Mac names: the Windows plac
 
 Confinement while a path is in use: the folders of a resolved path (the share's root and every folder above the last part) are opened without following a link, judged again through the open handle (reparse point or not), and held open without delete sharing until the request is done, so on Windows no one can rename, replace or delete them in between; the last part is opened without following a link (`FILE_FLAG_OPEN_REPARSE_POINT`) and the open handle is asked whether it is a reparse point. This relies on Windows' sharing rules and is checked here only with a stand-in file system and, for the last part, a real symbolic link on Linux; it is checked on a real Windows computer in W-4. What it does not cover, and says so: a process on the same computer that holds delete rights on a folder and swaps the last part for a link after the open handle was judged (the open file is the file that was judged).
 this computer could do it), and anything about a real NTFS volume that only a real Windows computer shows (it is not checked under Wine; see below).
+
+## Opening a peer's folder (mount)
+
+`hopwire mount <peer> [X:]` opens the folder a paired Mac, Linux, Raspberry Pi or Windows computer shares with this one as a drive letter (the letter asked for, or the first free one from `Z` down to `E`); `hopwire unmount [<peer>|X:]` takes it away.
+Nothing is installed and no administrator is needed: it is the same small WebDAV server a Mac opens with `mount_webdav` (`crates/link-mount/src/webdav.rs`), opened with the system's own `net use`. Nothing changes for a Mac, Linux or Pi computer, and no pairing is redone.
+
+* **What runs.** `mount` starts itself again in the background (our own program and arguments, started detached, with no console), which dials the peer like every command, lists the folder, starts the server on `127.0.0.1` (a port the system picks, a random secret as the first part of every address; a request whose `Host` is not that address is refused;
+  nothing else listens), and runs `net.exe use X: http://127.0.0.1:<port>/<secret>/ /persistent:no` from the Windows system folder (never found through a search path, never `cmd`, one argument each, no password, no prompt). `/persistent:no`: the drive is not made again at the next sign-in, when the server behind it is gone.
+  The program also asks `sc.exe query WebClient` whether the WebClient service is there. The program lists `net use` to see that the drive is there and to find the drives it made: a drive is its own only when it is that letter, on that port, on 127.0.0.1 (a network drive, or another letter, is never taken away).
+* **Close.** `unmount` asks the background process to close the folder by making the file `mount.close` in the computer's settings folder (Windows has no signal to send to a process with no console; the process looks for the file four times a second and takes it away), and waits. The process sends what is unsent to the peer, then runs
+  `net use X: /delete`; with files open in the drive it says so ("X: is in use; close what is open in it") and leaves it open. `--discard` drops unsent changes as on every system. A process that keeps a folder open holds `mount.lock`, shared with no one, so another process can see it is still there; if it was killed, `unmount` finds the drive in `net use`, takes it away with `/delete /y` and clears what the process left.
+  Closing the drive from another window (`net use X: /delete`) ends the process and its server within a few seconds.
+* **A lost connection.** The peer going away, or this computer sleeping, is what a Mac and a Linux computer see too: files already opened keep opening, the others fail within 10 seconds, the listing stays, and it comes back by itself ("cannot reach <peer>; reconnects by itself" in `status`/`mount`). Every call to `net` and `sc` has a deadline (30 seconds to connect or disconnect, 10 for a list or a query), so a Windows that does not answer is said plainly and never waited for.
+* **The limits, said when a folder opens and in `hopwire mount --help`.** (1) The WebClient service must be running; Windows usually starts it when a folder is opened (unless it is disabled); if it is not there, the words say how to start it (`Start-Service WebClient` in a PowerShell opened as administrator, or `net start webclient`) and, on Windows Server, how to install it (`Install-WindowsFeature WebDAV-Redirector`).
+  (2) Windows refuses files over 50 MB by default (a copy fails with "The file size exceeds the limit allowed and cannot be saved"; an administrator can raise `FileSizeLimitInBytes` of the WebClient service); `hopwire cp` moves big files. (3) A big folder is slow: Windows asks for every listing and fetches a file whole when it opens it. (4) Microsoft has marked WebDAV in Windows as deprecated: it works today and may be taken out of a later Windows.
+* **What it does not change.** The shared folder's rules hold through WebDAV: the request goes to the same `Vfs` the Mac and Linux mounts use, and from there to the peer's folder, where `Root::resolve` (relative, normalised, no symbolic link, the ignore list, the NTFS rules above when the folder is on a Windows computer) answers for every path; nothing outside the shared folder is reachable, and a folder is shared only after its owner ran `share` (and with a peer only after `share --with`).
+* **The secret in the address.** `net.exe` gets the address in its argument list, which any program of the same user can read while it runs, as `mount_webdav`'s is on a Mac (another user cannot reach a loopback port with a secret path it does not know; the same user could read the files anyway). The address is never printed or logged: whatever `net` says is cleaned of it, and a second time before it is shown. It lasts as long as the folder is open and is new for every mount. No address without a secret is used (anything else on the loopback port could then open the folder).
+* **Not checked on a real Windows computer.** What `net use` and `sc query` print, and how Windows' WebDAV client talks to the server (it may ask for things the Mac does not), are written from Microsoft's documentation and are checked here only with stand-in tools and a WebDAV client run by hand. The real check is W-4.
 
 ## Where things are kept
 
