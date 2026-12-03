@@ -34,6 +34,8 @@ The programs are single static files; there is nothing else to install. The Mac 
 
 `link-hub` is a program for a server, so its archives are for the three Linux targets only; there is no Mac build of it.
 
+Windows: the program is built and checked with every release, but no Windows download is published yet. The build is packed as a `.zip` that is kept apart from the files above, and `install.ps1` installs it for one user with no administrator. `docs/windows.md` has the details, including that the program is not signed.
+
 To build it yourself you need [rustup](https://rustup.rs); the repository picks the right Rust version:
 
     cargo build --release --locked -p hopwire -p link-hub      # programs in target/release/
