@@ -3,11 +3,13 @@
 # Copyright 2026 Carsten Winsnes
 # Builds the targets (scripts/release-bins) at the current commit and packs them the way a release is published: one
 # <program>-<version>-<target>.tar.gz per program and target, install.sh, and SHA256SUMS over the archives.
+# A program marked :hold in scripts/release-bins (hopwire for Windows) is built too and packed as <program>-<version>-<target>.zip into
+# <out>/held/<platform>/ with SHA256SUMS-<platform> beside it: held back, never at the top level that a release uploads.
 #   bash scripts/release-build.sh [--out DIR] [--version X.Y.Z]      default out: dist/
 # The version is the workspace version in Cargo.toml; --version (or a vX.Y.Z tag on HEAD) must equal it.
 # A relative --out is taken from the caller's directory. An --out that exists and is not empty is refused; the script deletes nothing.
 # Refuses a tree with uncommitted changes to tracked files other than CLAUDE.md (the build must be exactly the commit).
-# Test seam: RELEASE_BUILD_FAKE_BIN_DIR=<dir> skips the cargo build and reads <dir>/<target>/release/<program> instead of target/.
+# Test seam: RELEASE_BUILD_FAKE_BIN_DIR=<dir> skips the cargo build and reads <dir>/<target>/release/<program> (<program>.exe for Windows) instead of target/.
 set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 caller="$PWD"
@@ -75,11 +77,50 @@ if [ "$count" -ne "$expected" ]; then
     exit 1
 fi
 
-if [ -f install.sh ]; then cp install.sh "$out/install.sh"; fi
-if command -v sha256sum > /dev/null 2>&1; then
-    (cd "$out" && sha256sum -- *.tar.gz > SHA256SUMS)
-else
-    (cd "$out" && shasum -a 256 -- *.tar.gz > SHA256SUMS)
+# The held files: a .zip per program (Expand-Archive and the install script read it on a stock Windows) in <out>/held/<platform>/, and the checksums of
+# that folder in SHA256SUMS-<platform> (a name that cannot clash with the top-level SHA256SUMS the day a person moves the files into a release).
+held_count=0
+held_expected=0
+held_platforms=""
+for t in $targets; do
+    for bin in $(bash scripts/cross-build.sh --holds "$t"); do
+        held_expected=$((held_expected + 1))
+        case "$t" in
+            *-windows-*) plat=windows; exe="$bin.exe" ;;
+            *) echo "release-build: $bin for $t is held but no platform is known for it" >&2; exit 1 ;;
+        esac
+        f="$bin_root/$t/release/$exe"
+        [ -f "$f" ] || continue
+        command -v zip > /dev/null 2>&1 || { echo "release-build: zip is needed to pack $bin for $plat (apt install zip, or it is on a Mac already)" >&2; exit 1; }
+        name="$bin-$ver-$t"
+        mkdir "$stage/$name"
+        cp "$f" README.md "$stage/$name/"
+        mkdir -p "$out/held/$plat"
+        (cd "$stage" && zip -q -X -D -r "$out/held/$plat/$name.zip" "$name")
+        case " $held_platforms " in *" $plat "*) ;; *) held_platforms="$held_platforms $plat" ;; esac
+        held_count=$((held_count + 1))
+    done
+done
+if [ "$held_count" -ne "$held_expected" ]; then
+    echo "release-build: expected $held_expected held files, built $held_count" >&2
+    exit 1
 fi
+
+if [ -f install.sh ]; then cp install.sh "$out/install.sh"; fi
+sums() { # sums <dir> <extension> <sums file name>: the checksums of the <dir>/*.<extension> files, a hash, two spaces and a bare name
+    if command -v sha256sum > /dev/null 2>&1; then
+        (cd "$1" && sha256sum -- *."$2" > "$3")
+    else
+        (cd "$1" && shasum -a 256 -- *."$2" > "$3")
+    fi
+}
+sums "$out" tar.gz SHA256SUMS
 cat "$out/SHA256SUMS"
 echo "release-build: $count archives and SHA256SUMS in $out"
+for plat in $held_platforms; do
+    sums "$out/held/$plat" zip "SHA256SUMS-$plat"
+    cat "$out/held/$plat/SHA256SUMS-$plat"
+done
+if [ "$held_count" -gt 0 ]; then
+    echo "release-build: $held_count held file(s) in $out/held (checksummed there; NOT among the files to upload, nobody can get them until a person moves them)"
+fi
