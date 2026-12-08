@@ -5,7 +5,8 @@
 #   bash scripts/cross-build.sh --all | <target>...      needs scripts/install-cross-tools.sh first
 #   bash scripts/cross-build.sh --list                   the targets
 #   bash scripts/cross-build.sh --bins <target>          the programs built for it
-#   bash scripts/cross-build.sh --packs <target>         the programs a release packs for it
+#   bash scripts/cross-build.sh --packs <target>         the programs a release packs for it (top level of the release)
+#   bash scripts/cross-build.sh --holds <target>         the programs it packs but holds back (<out>/held/, never uploaded)
 # The FUSE mount is Linux only. The 32-bit Raspberry Pi target is armv7-unknown-linux-musleabihf.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -25,6 +26,7 @@ case "${1:-}" in
 --list) echo "$all_targets"; exit 0 ;;
 --bins) words_for "${2:?--bins needs a target}" | cut -d: -f2; exit 0 ;;
 --packs) words_for "${2:?--packs needs a target}" | awk -F: 'NF == 2 { print $2 }'; exit 0 ;;
+--holds) words_for "${2:?--holds needs a target}" | awk -F: 'NF == 3 && $3 == "hold" { print $2 }'; exit 0 ;;
 esac
 [ $# -gt 0 ] || { echo "usage: cross-build.sh --all | <target>..." >&2; exit 2; }
 if [ "$1" = "--all" ]; then

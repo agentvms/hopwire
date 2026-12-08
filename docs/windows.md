@@ -4,9 +4,9 @@ Windows is a computer you work from: `hopwire.exe` pairs with other computers (L
 copies files both ways. It is also a computer others can reach: a paired computer whose owner here ran `allow <peer> shell` can open a shell on it, run commands and copy
 files, and a folder shared from it can be mounted by a Mac, Linux or Windows peer (below). Windows can also open a paired computer's shared folder as a drive letter (`mount`, below).
 
-Nothing is published for Windows yet. The program is built (`bash scripts/cross-build.sh x86_64-pc-windows-gnu`, target `x86_64-pc-windows-gnu`, with zig)
-so the checks cover it, and `scripts/release-bins` marks it `:build`: it is built, not packed into a release. Every pull request is also linted for it
-(`bash scripts/clippy-windows.sh`, part of `scripts/check.sh` when zig is installed).
+Nothing for Windows is published yet. The program is built (`bash scripts/cross-build.sh x86_64-pc-windows-gnu`, with zig) and linted on every pull request
+(`bash scripts/clippy-windows.sh`, part of `scripts/check.sh` when zig is installed). The release build packs it as a `.zip` that is held back from the files a release
+uploads (next section). There is no Windows on ARM build.
 
 ## What works, what does not
 
@@ -19,6 +19,47 @@ so the checks cover it, and `scripts/release-bins` marks it `:build`: it is buil
 | the background service | yes: a Task Scheduler task at logon (below) |
 | allowing a peer a shell, commands and copies into this computer | yes: `allow <peer> shell`, at a terminal, as on every system (below) |
 | `mount`, `unmount` | yes: a drive letter, through Windows' own WebDAV client (below), with limits |
+
+## The Windows download (built, held back, not published)
+
+`bash scripts/release-build.sh --out <dir>` builds `hopwire.exe` with the other targets (`x86_64-pc-windows-gnu`) and packs it as `hopwire-<version>-x86_64-pc-windows-gnu.zip`
+(`hopwire.exe` and `README.md`) in `<dir>/held/windows/`, with `SHA256SUMS-windows` beside it. `scripts/release-bins` marks the target `:hold`: built and packed, but only into `held/`.
+The files at the top of `<dir>` (the archives, `SHA256SUMS`), which a release uploads, are the same as before. The tests of `release-build.sh` check that the zip is built and
+checksummed, that the top-level `SHA256SUMS` does not list it, and that the draft release names the top-level files one by one instead of taking all of `dist/`. The checksum file has its own name so that
+it can sit next to `SHA256SUMS` in one release on the day a person moves the files out of `held/`. Until then nobody can download a Windows file and no install page links to one.
+
+**Not signed.** The zip and `hopwire.exe` carry no signature, so Windows SmartScreen warns the first time the program runs ("Windows protected your PC"). Choose *More info*, then *Run anyway*.
+Signing needs an account and money and is a separate decision. The notes of a Windows release must say this plainly, for example:
+"The Windows version is not signed. Windows SmartScreen will warn when you first run it: choose More info, then Run anyway. Check the download against SHA256SUMS-windows first."
+
+**`install.ps1`** (in the root of this repository; Windows PowerShell 5.1 or newer) installs the zip for the current user:
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -BaseUrl https://<where SHA256SUMS-windows and the zip are>
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -ReleaseFile .\hopwire-<version>-x86_64-pc-windows-gnu.zip     # a zip you already have, next to SHA256SUMS-windows
+    powershell -NoProfile -File .\install.ps1 -Help
+
+(`-ExecutionPolicy Bypass` is for that one run of PowerShell and changes no setting.) It puts `hopwire.exe` in `%LOCALAPPDATA%\Programs\hopwire` (`-InstallDir` picks another folder), adds that folder to the user's own PATH
+(`-NoPath` does not), and says what to do next (`hopwire pair`). It starts nothing and makes no sign-in task: `hopwire` makes its own when a computer is paired or a folder is shared (below).
+It takes no code or password. Running it again is the update: it reads the installed version (`hopwire --version`) and installs only a newer build, or any build with `-Force`. `-DryRun` checks the download and says what it would do.
+There is no address built in: a public download page does not exist yet, so `-BaseUrl` is always given.
+
+| threat | answer |
+|---|---|
+| the download goes over plain http, or is redirected to it | `-BaseUrl` must be `https://` with no name or password in it (anything else is refused before a request is made); the address the answer finally came from must be https too |
+| the zip is not the one that was built | the zip's SHA-256 is compared with `SHA256SUMS-windows` before anything is unpacked or run; a mismatch installs nothing and leaves nothing behind |
+| the checksum file and the zip come from the same address | the check protects against a damaged or swapped zip, not against someone who controls the address, as with `install.sh`; the address is the one trust decision |
+| a zip with other files or paths in it (a path out of the folder, a second program) | one entry is read, by its exact name `hopwire-<version>-x86_64-pc-windows-gnu/hopwire.exe` (letter case counts); nothing else is unpacked, so no path in the zip is ever used to write a file |
+| the program in the zip is not the version listed | the unpacked file is run once (`--version`, 20 seconds at most) and must report the version the checksum file names, before it is put in place |
+| it asks for administrator rights, or changes the machine | it never elevates, writes only to the install folder, the user's own PATH (`HKCU`) and its own temporary folder, and never to `Program Files`, the machine's PATH or any policy |
+| the old program is running while it is replaced | a running program can be renamed but not overwritten: the old file is renamed aside, the new one moved in, the old one deleted (or left for the next run when Windows still holds it); a copy that is running keeps the old version until it restarts |
+| a pairing code or key ends up in a log | the script never asks for one and prints none; the pairing code goes to `hopwire pair -` on its standard input |
+| a second way to start at sign-in | none: only `hopwire`'s own Task Scheduler task, made by `pair` and `share` |
+
+The checks: `bash scripts/test-install-ps1.sh` reads `install.ps1` for what it must never contain (elevation, `Invoke-Expression`, an `http://` address, a machine-wide setting, a second service mechanism, a built-in address, a secret as a parameter) and for the order of its steps
+(address check, download, checksum, comparison, unpack, run, install). With PowerShell installed (`bash scripts/install-pwsh.sh`) it also runs the script against zips built on the spot and a local https server with a throwaway certificate:
+a wrong checksum, a zip changed after its checksum was made, a zip with the program at another path (top level, another folder, `..`, absolute, another letter case), http, ftp, file, share and no-scheme addresses, a name and password in the address,
+an https address that answers with a redirect to http, a certificate nobody trusts, the install and the update, a checksum file with several builds. What cannot run off Windows is checked on a real Windows computer: starting the program for its version,
+the PATH setting, renaming a running program.
 
 ## Windows as the far end
 
@@ -105,6 +146,8 @@ On Unix a key file is made mode 0600. Windows has no modes, so the same promise 
 (`pair`, `share`, ...) and removed by the commands that stop it (`unpair`, `stop`, `remove`). The task is per user, needs no administrator, stores no password
 (`InteractiveToken`, `LeastPrivilege`), starts at that user's logon, is started again a minute after it stops, and never runs twice at once.
 
+* **No command removes this task.** `unpair` ends a peer's access but not the service, and neither does `stop` (that is for a cloud machine). The task stays until it is deleted in Task Scheduler (`schtasks /Query` lists it,
+  `schtasks /Delete /TN <name> /F` removes it); the same is true of the unit on Linux and the agent on a Mac. The real-machine check removes the task it made itself.
 * `schtasks.exe` is run from the Windows system folder with fixed arguments (`/Create /TN <name> /XML <file> /F`, `/Run`, `/End`, `/Delete`, `/Query`). The task itself is an XML file the program
   writes (UTF-16, with a byte order mark), so no path is ever pasted into a command line the Task Scheduler reads as text.
 * The program path and the settings folder are written XML-escaped; the arguments are quoted the way Windows splits a command line. A path holding a control character
