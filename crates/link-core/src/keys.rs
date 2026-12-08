@@ -77,7 +77,7 @@ impl KeyPair {
         KeyPair::from_private(kp.private.try_into().expect("32 bytes"), kp.public)
     }
 
-    fn from_private(private: [u8; 32], public: Vec<u8>) -> KeyPair {
+    pub(crate) fn from_private(private: [u8; 32], public: Vec<u8>) -> KeyPair {
         KeyPair {
             private,
             public: PublicKey(public.try_into().expect("32 bytes")),
