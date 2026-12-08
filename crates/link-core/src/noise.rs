@@ -202,3 +202,121 @@ where
     .await
     .map_err(|_| Error::Timeout)?
 }
+
+/// The wire does not change with the snow version: the handshake and the first transport messages are fixed byte for byte against
+/// vectors recorded with snow 0.10.0 (`tests/fixtures/noise_golden.txt`), in both directions. Fixed ephemeral keys make the bytes repeatable;
+/// the builder, the pattern and the prologue are the ones the sign-in uses.
+#[cfg(test)]
+mod golden {
+    use super::*;
+    use std::collections::HashMap;
+
+    const FIXTURE: &str = include_str!("../tests/fixtures/noise_golden.txt");
+
+    fn unhex(s: &str) -> Vec<u8> {
+        assert!(s.len().is_multiple_of(2), "odd hex");
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    /// Section name to its `key=value` lines.
+    fn sections() -> Vec<(String, HashMap<String, Vec<u8>>)> {
+        let mut out: Vec<(String, HashMap<String, Vec<u8>>)> = Vec::new();
+        for line in FIXTURE
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                out.push((name.to_string(), HashMap::new()));
+            } else {
+                let (k, v) = line.split_once('=').expect("key=value");
+                out.last_mut()
+                    .expect("a section first")
+                    .1
+                    .insert(k.to_string(), unhex(v));
+            }
+        }
+        out
+    }
+
+    fn key(fill: u8, public: &[u8]) -> KeyPair {
+        KeyPair::from_private([fill; 32], public.to_vec())
+    }
+
+    fn pub_key(b: &[u8]) -> PublicKey {
+        PublicKey(b.try_into().expect("32 bytes"))
+    }
+
+    #[test]
+    fn handshake_bytes_match_the_vectors_from_snow_0_10_0() {
+        let all = sections();
+        assert_eq!(
+            all.len(),
+            2,
+            "the fixture holds a plain and a bound handshake"
+        );
+        for (name, v) in all {
+            let (ip, rp) = (&v["initiator_public"], &v["responder_public"]);
+            let (device, machine) = (key(0x11, ip), key(0x12, rp));
+            let pro = prologue(&v["extra"]);
+            let at = |m: &str| format!("[{name}] {m}");
+
+            // New initiator against the recorded machine side.
+            let mut i = builder(&device, &pro)
+                .unwrap()
+                .fixed_ephemeral_key_for_testing_only(&[0x21; 32])
+                .build_initiator()
+                .unwrap();
+            let (mut buf, mut out) = (vec![0u8; 1024], vec![0u8; 1024]);
+            let n = i.write_message(&[], &mut buf).unwrap();
+            assert_eq!(buf[..n], v["m1"][..], "{}", at("first message"));
+            i.read_message(&v["m2"], &mut out)
+                .unwrap_or_else(|e| panic!("[{name}] old second message: {e:?}"));
+            assert_eq!(
+                remote_key(&i).unwrap(),
+                pub_key(rp),
+                "{}",
+                at("machine key")
+            );
+            let n = i.write_message(&[], &mut buf).unwrap();
+            assert_eq!(buf[..n], v["m3"][..], "{}", at("third message"));
+            let t = i.into_stateless_transport_mode().unwrap();
+            let n = t
+                .read_message(0, &v["responder_t0"], &mut out)
+                .unwrap_or_else(|e| panic!("[{name}] old accept: {e:?}"));
+            assert_eq!(&out[..n], ACCEPT);
+            let n = t
+                .write_message(0, b"hello from the device", &mut buf)
+                .unwrap();
+            assert_eq!(buf[..n], v["initiator_t0"][..], "{}", at("transport 0"));
+            let n = t.write_message(7, b"seventh", &mut buf).unwrap();
+            assert_eq!(buf[..n], v["initiator_t7"][..], "{}", at("transport 7"));
+
+            // New responder against the recorded device side.
+            let mut r = builder(&machine, &pro)
+                .unwrap()
+                .fixed_ephemeral_key_for_testing_only(&[0x22; 32])
+                .build_responder()
+                .unwrap();
+            r.read_message(&v["m1"], &mut out)
+                .unwrap_or_else(|e| panic!("[{name}] old first message: {e:?}"));
+            let n = r.write_message(&[], &mut buf).unwrap();
+            assert_eq!(buf[..n], v["m2"][..], "{}", at("second message"));
+            r.read_message(&v["m3"], &mut out)
+                .unwrap_or_else(|e| panic!("[{name}] old third message: {e:?}"));
+            assert_eq!(remote_key(&r).unwrap(), pub_key(ip), "{}", at("device key"));
+            let t = r.into_stateless_transport_mode().unwrap();
+            let n = t
+                .read_message(0, &v["initiator_t0"], &mut out)
+                .unwrap_or_else(|e| panic!("[{name}] old transport 0: {e:?}"));
+            assert_eq!(&out[..n], b"hello from the device");
+            let n = t
+                .read_message(7, &v["initiator_t7"], &mut out)
+                .unwrap_or_else(|e| panic!("[{name}] old transport 7: {e:?}"));
+            assert_eq!(&out[..n], b"seventh");
+            let n = t.write_message(0, ACCEPT, &mut buf).unwrap();
+            assert_eq!(buf[..n], v["responder_t0"][..], "{}", at("accept"));
+        }
+    }
+}
